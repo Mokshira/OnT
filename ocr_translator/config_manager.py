@@ -27,6 +27,7 @@ DEFAULT_PROMPT_TEMPLATE = DEFAULT_TRANSLATION_PROMPT_TEMPLATE
 
 DEFAULT_MODEL_NAME = "gpt-5.4"
 DEFAULT_REFRESH_SHORTCUT = "Ctrl+Shift+R"
+DEFAULT_CAPTURE_SHORTCUT = "Ctrl+Shift+A"
 DEFAULT_CONFIG_FILE_NAME = "config.json"
 LEGACY_CONFIG_FILE_NAME = "config.son"
 DEFAULT_API_PROFILE_NAME = "默认配置"
@@ -125,6 +126,7 @@ class AppConfig:
     ocr_prompt_template: str = DEFAULT_OCR_PROMPT_TEMPLATE
     translation_prompt_template: str = DEFAULT_TRANSLATION_PROMPT_TEMPLATE
     refresh_shortcut: str = DEFAULT_REFRESH_SHORTCUT
+    capture_shortcut: str = DEFAULT_CAPTURE_SHORTCUT
     subtitle_font_size: int = DEFAULT_SUBTITLE_FONT_SIZE
     subtitle_font_color: str = DEFAULT_SUBTITLE_FONT_COLOR
     subtitle_background_color: str = DEFAULT_SUBTITLE_BACKGROUND_COLOR
@@ -211,6 +213,9 @@ class AppConfig:
         )
         self.refresh_shortcut = (
             str(self.refresh_shortcut).strip() or DEFAULT_REFRESH_SHORTCUT
+        )
+        self.capture_shortcut = (
+            str(self.capture_shortcut).strip() or DEFAULT_CAPTURE_SHORTCUT
         )
 
         self.subtitle_font_size = min(
@@ -471,6 +476,10 @@ class ConfigManager:
             "refresh_shortcut": _coerce_str(
                 data.get("refresh_shortcut"),
                 DEFAULT_REFRESH_SHORTCUT,
+            ),
+            "capture_shortcut": _coerce_str(
+                data.get("capture_shortcut"),
+                DEFAULT_CAPTURE_SHORTCUT,
             ),
             "subtitle_font_size": _coerce_int(
                 data.get("subtitle_font_size"),

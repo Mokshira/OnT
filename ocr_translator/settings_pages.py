@@ -13,7 +13,11 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-from .config_manager import DEFAULT_MODEL_NAME, DEFAULT_REFRESH_SHORTCUT
+from .config_manager import (
+    DEFAULT_CAPTURE_SHORTCUT,
+    DEFAULT_MODEL_NAME,
+    DEFAULT_REFRESH_SHORTCUT,
+)
 from .ui_widgets import (
     Pill,
     PromptTextEdit,
@@ -376,7 +380,7 @@ class SettingsPages(QObject):
         page, layout = self._page_scaffold(
             "KEYBOARD",
             "快捷键",
-            "设置从任意应用触发截图识别的全局快捷键。",
+            "设置从任意应用开始框选截图或刷新识别的全局快捷键。",
         )
 
         self.refresh_shortcut_hint_label = QLabel()
@@ -390,11 +394,28 @@ class SettingsPages(QObject):
         shortcut_layout.addWidget(self.refresh_shortcut_input)
         shortcut_layout.addWidget(self.refresh_shortcut_hint_label)
         self.refresh_shortcut_row = self._settings_row(
-            "截图快捷键",
-            "保存时会重新注册全局快捷键",
+            "刷新截图快捷键",
+            "重新识别上次框选区域，保存时会重新注册全局快捷键",
             shortcut_group,
         )
         layout.addWidget(self.refresh_shortcut_row)
+
+        self.capture_shortcut_hint_label = QLabel()
+        self.capture_shortcut_hint_label.setObjectName("Hint")
+        self.capture_shortcut_input = ShortcutCaptureEdit(
+            self.capture_shortcut_hint_label
+        )
+        self.capture_shortcut_input.setKeySequence(DEFAULT_CAPTURE_SHORTCUT)
+
+        capture_group, capture_layout = self._field_group(6)
+        capture_layout.addWidget(self.capture_shortcut_input)
+        capture_layout.addWidget(self.capture_shortcut_hint_label)
+        self.capture_shortcut_row = self._settings_row(
+            "开始框选快捷键",
+            "从任意应用重新框选截图区域，保存时会重新注册全局快捷键",
+            capture_group,
+        )
+        layout.addWidget(self.capture_shortcut_row)
 
         note = QFrame()
         # 新 UI：「快捷键冲突」属于警示类提醒，改用橙色 NoteCard（.note-card），

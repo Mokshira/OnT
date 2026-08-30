@@ -10,6 +10,7 @@ from PyQt6.QtGui import (
     QColor,
     QCursor,
     QGuiApplication,
+    QImage,
     QMouseEvent,
     QPainter,
     QPen,
@@ -56,6 +57,22 @@ def _qimage_to_pil_image(qimage) -> Image.Image:
     ).convert("RGB")
 
 
+def _pil_image_to_qpixmap(image: Image.Image) -> QPixmap:
+    """
+    将 PIL.Image 转换为 QPixmap（用于跨屏拼合结果的预览显示）。
+    """
+    rgba_image = image.convert("RGBA")
+    buffer = rgba_image.tobytes("raw", "RGBA")
+    qimage = QImage(
+        buffer,
+        rgba_image.width,
+        rgba_image.height,
+        rgba_image.width * 4,
+        QImage.Format.Format_RGBA8888,
+    )
+    return QPixmap.fromImage(qimage.copy())
+
+
 def capture_region(rect: QRect) -> Optional[CaptureResult]:
     """
     根据给定矩形区域直接截图，并返回统一的 CaptureResult。
@@ -64,34 +81,72 @@ def capture_region(rect: QRect) -> Optional[CaptureResult]:
     原因是鼠标框选得到的是 Qt 的屏幕坐标体系，在开启系统缩放
     （如 125%、150%）时，Qt 与 mss 可能出现逻辑坐标/物理像素偏移，
     导致截图位置整体上移或下移。使用 Qt 原生抓屏可保持坐标一致。
+
+    多显示器下选区可能横跨多块屏幕（各自分辨率 / 缩放不同，
+    devicePixelRatio 也不同），因此按屏幕逐块抓取：
+    - 单屏选区：直接使用该屏幕原生分辨率，不做任何转换；
+    - 跨屏选区：各屏分别抓取后按逻辑坐标拼合到同一张画布上，
+      保证每一屏的内容都落在正确位置。
     """
     normalized_rect = rect.normalized()
     if normalized_rect.width() < 1 or normalized_rect.height() < 1:
         return None
 
     try:
-        screen = QGuiApplication.screenAt(normalized_rect.center())
-        if screen is None:
-            screen = QGuiApplication.primaryScreen()
-        if screen is None:
+        pieces: list[tuple[QRect, QPixmap]] = []
+        for screen in QGuiApplication.screens():
+            intersected = screen.geometry().intersected(normalized_rect)
+            if intersected.isNull():
+                continue
+
+            screen_geometry = screen.geometry()
+            local_rect = intersected.translated(-screen_geometry.topLeft())
+            pixmap = screen.grabWindow(
+                0,
+                local_rect.x(),
+                local_rect.y(),
+                intersected.width(),
+                intersected.height(),
+            )
+            if not pixmap.isNull():
+                pieces.append((intersected, pixmap))
+
+        if not pieces:
             return None
 
-        screen_geometry = screen.geometry()
-        local_x = normalized_rect.left() - screen_geometry.left()
-        local_y = normalized_rect.top() - screen_geometry.top()
+        # 常见路径：选区完全落在单块屏幕内，直接使用该屏幕原生分辨率。
+        if len(pieces) == 1 and pieces[0][0] == normalized_rect:
+            pixmap = pieces[0][1]
+            image = _qimage_to_pil_image(pixmap.toImage())
+            return CaptureResult(image=image, pixmap=pixmap, rect=normalized_rect)
 
-        pixmap = screen.grabWindow(
-            0,
-            local_x,
-            local_y,
-            normalized_rect.width(),
-            normalized_rect.height(),
+        # 跨屏选区：按逻辑坐标把各屏内容拼到同一张画布上。
+        canvas = Image.new(
+            "RGB",
+            (normalized_rect.width(), normalized_rect.height()),
+            (0, 0, 0),
         )
-        if pixmap.isNull():
-            return None
+        for intersected, pixmap in pieces:
+            piece_image = _qimage_to_pil_image(pixmap.toImage())
+            if (
+                piece_image.width != intersected.width()
+                or piece_image.height != intersected.height()
+            ):
+                piece_image = piece_image.resize(
+                    (intersected.width(), intersected.height()),
+                    Image.Resampling.LANCZOS,
+                )
+            offset = (
+                intersected.x() - normalized_rect.x(),
+                intersected.y() - normalized_rect.y(),
+            )
+            canvas.paste(piece_image, offset)
 
-        image = _qimage_to_pil_image(pixmap.toImage())
-        return CaptureResult(image=image, pixmap=pixmap, rect=normalized_rect)
+        return CaptureResult(
+            image=canvas,
+            pixmap=_pil_image_to_qpixmap(canvas),
+            rect=normalized_rect,
+        )
     except Exception:
         return None
 
@@ -271,24 +326,28 @@ class SelectionFrameOverlay(QWidget):
         painter.drawLine(right - 6, bottom, right, bottom - 6)
 
 
-class ScreenCaptureOverlay(QWidget):
+class _ScreenOverlayWindow(QWidget):
     """
-    全屏截图遮罩层：
-    - 覆盖所有显示器的虚拟桌面区域
-    - 支持鼠标拖拽框选
-    - 截图完成后发出结果信号
+    单块屏幕的截图遮罩窗口。
+
+    多显示器（尤其是各屏分辨率 / 缩放比例不同）时，Qt 在 Windows 上是
+    per-monitor DPI 感知的：跨屏的顶层窗口只能有一个 devicePixelRatio，
+    遮罩绘制与选区矩形会在另一块屏幕上整体错位；showFullScreen() 也
+    只会把窗口吸附到其所在的某一块屏幕。因此这里为每块屏幕单独创建
+    一个只属于该屏幕的遮罩窗口，所有坐标都在本屏内部换算，避免跨屏
+    逻辑坐标 / 物理像素不一致的问题。
     """
 
-    capture_completed = pyqtSignal(object)
+    selection_started = pyqtSignal(QPoint)   # 按下点（全局逻辑坐标）
+    selection_moved = pyqtSignal(QPoint)     # 拖动中的点（全局逻辑坐标）
+    selection_finished = pyqtSignal(QPoint)  # 释放点（全局逻辑坐标）
     capture_canceled = pyqtSignal()
 
-    def __init__(self) -> None:
+    def __init__(self, screen_geometry: QRect) -> None:
         super().__init__()
-        self._origin = QPoint()
-        self._current = QPoint()
-        self._selection_rect = QRect()
-        self._virtual_geometry = self._get_virtual_geometry()
+        self.screen_geometry = QRect(screen_geometry)
         self._is_selecting = False
+        self._selection_rect = QRect()  # 全局逻辑坐标
         self._setup_window()
 
     def _setup_window(self) -> None:
@@ -300,84 +359,49 @@ class ScreenCaptureOverlay(QWidget):
         )
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self.setCursor(Qt.CursorShape.CrossCursor)
-        self.setGeometry(self._virtual_geometry)
 
-    @staticmethod
-    def _get_virtual_geometry() -> QRect:
-        """
-        计算所有显示器组成的虚拟桌面边界。
-        该方法可确保多显示器下坐标正确。
-        """
-        screens = QGuiApplication.screens()
-        if not screens:
-            return QRect(0, 0, 1920, 1080)
-
-        geometry = screens[0].geometry()
-        for screen in screens[1:]:
-            geometry = geometry.united(screen.geometry())
-        return geometry
-
-    def start_capture(self) -> None:
-        """
-        显示截图遮罩层并进入截图模式。
-        """
-        self._origin = QPoint()
-        self._current = QPoint()
-        self._selection_rect = QRect()
+    def show_for_capture(self) -> None:
+        """把窗口铺满自己负责的那块屏幕并显示。"""
         self._is_selecting = False
-        self.setGeometry(self._virtual_geometry)
+        self._selection_rect = QRect()
+        self.setGeometry(self.screen_geometry)
         self.showFullScreen()
-        self.show()
         self.raise_()
-        self.activateWindow()
+
+    def set_selection_rect(self, global_rect: QRect) -> None:
+        self._selection_rect = global_rect
+        self.update()
 
     def mousePressEvent(self, event: QMouseEvent) -> None:
         if event.button() == Qt.MouseButton.LeftButton:
             self._is_selecting = True
-            self._origin = event.globalPosition().toPoint()
-            self._current = self._origin
-            self._selection_rect = QRect(self._origin, self._current).normalized()
-            self.update()
+            self.selection_started.emit(event.globalPosition().toPoint())
+            event.accept()
             return
         if event.button() == Qt.MouseButton.RightButton:
-            self._cancel_capture()
+            self.capture_canceled.emit()
+            event.accept()
             return
         super().mousePressEvent(event)
 
     def mouseMoveEvent(self, event: QMouseEvent) -> None:
         if self._is_selecting:
-            self._current = event.globalPosition().toPoint()
-            self._selection_rect = QRect(self._origin, self._current).normalized()
-            self.update()
+            self.selection_moved.emit(event.globalPosition().toPoint())
+            event.accept()
             return
         super().mouseMoveEvent(event)
 
     def mouseReleaseEvent(self, event: QMouseEvent) -> None:
         if event.button() == Qt.MouseButton.LeftButton and self._is_selecting:
             self._is_selecting = False
-            self._current = event.globalPosition().toPoint()
-            self._selection_rect = QRect(self._origin, self._current).normalized()
-            self.update()
-
-            if self._selection_rect.width() < 5 or self._selection_rect.height() < 5:
-                self._cancel_capture()
-                return
-
-            self.hide()
-            QApplication.processEvents()
-            result = self._capture_selected_region()
-
-            if result is None:
-                self.capture_canceled.emit()
-            else:
-                self.capture_completed.emit(result)
+            self.selection_finished.emit(event.globalPosition().toPoint())
+            event.accept()
             return
-
         super().mouseReleaseEvent(event)
 
     def keyPressEvent(self, event) -> None:
         if event.key() == Qt.Key.Key_Escape:
-            self._cancel_capture()
+            self.capture_canceled.emit()
             return
         super().keyPressEvent(event)
 
@@ -388,33 +412,147 @@ class ScreenCaptureOverlay(QWidget):
         # 整体半透明暗罩
         painter.fillRect(self.rect(), QColor(0, 0, 0, 90))
 
-        if not self._selection_rect.isNull():
-            local_rect = self._map_global_rect_to_local(self._selection_rect)
+        local_rect = self._map_global_rect_to_local(self._selection_rect)
+        visible_rect = local_rect.intersected(self.rect())
+        if visible_rect.isNull():
+            return
 
-            # 擦除选区暗罩，突出选中范围
-            painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_Clear)
-            painter.fillRect(local_rect, Qt.GlobalColor.transparent)
+        # 擦除选区暗罩，突出选中范围
+        painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_Clear)
+        painter.fillRect(visible_rect, Qt.GlobalColor.transparent)
 
-            painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceOver)
-            painter.setPen(QPen(QColor(0, 180, 255), 2))
-            painter.drawRect(local_rect)
+        painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceOver)
+        painter.setPen(QPen(QColor(0, 180, 255), 2))
+        painter.drawRect(visible_rect)
 
     def _map_global_rect_to_local(self, rect: QRect) -> QRect:
         """
-        将全局坐标矩形转换为当前窗口局部坐标。
-        因为当前窗口本身可能位于虚拟桌面的负坐标区域。
+        将全局逻辑坐标矩形转换为本窗口局部坐标。
+        本窗口只覆盖一块屏幕，窗口原点即该屏幕的逻辑原点。
         """
         top_left = rect.topLeft() - self.geometry().topLeft()
         return QRect(top_left, rect.size())
 
+
+class ScreenCaptureOverlay(QWidget):
+    """
+    全屏截图遮罩控制器：
+    - 为每块显示器创建独立的遮罩窗口（多显示器 / 不同分辨率下坐标正确）
+    - 框选矩形使用全局逻辑坐标，在各屏幕窗口之间共享并同步绘制
+    - 截图完成后发出结果信号
+    """
+
+    capture_completed = pyqtSignal(object)
+    capture_canceled = pyqtSignal()
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._overlay_windows: list[_ScreenOverlayWindow] = []
+        self._origin = QPoint()
+        self._current = QPoint()
+        self._selection_rect = QRect()
+        self._is_selecting = False
+
+    def start_capture(self) -> None:
+        """
+        显示截图遮罩层并进入截图模式。
+
+        每次开始都按当前屏幕配置重建遮罩窗口，避免运行期间
+        修改分辨率 / 插拔显示器后使用过期的屏幕几何信息。
+        """
+        self._origin = QPoint()
+        self._current = QPoint()
+        self._selection_rect = QRect()
+        self._is_selecting = False
+        self._rebuild_overlay_windows()
+
+        for window in self._overlay_windows:
+            window.show_for_capture()
+
+        # 让鼠标所在屏幕的遮罩窗口获得键盘焦点，保证 Esc 一定生效。
+        focus_window = self._window_at_cursor()
+        if focus_window is None and self._overlay_windows:
+            focus_window = self._overlay_windows[0]
+        if focus_window is not None:
+            focus_window.activateWindow()
+
+    def _rebuild_overlay_windows(self) -> None:
+        for window in self._overlay_windows:
+            window.deleteLater()
+        self._overlay_windows = []
+
+        screens = [screen for screen in QGuiApplication.screens() if screen is not None]
+        if not screens:
+            primary = QGuiApplication.primaryScreen()
+            if primary is not None:
+                screens = [primary]
+        for screen in screens:
+            window = _ScreenOverlayWindow(screen.geometry())
+            window.selection_started.connect(self._on_selection_started)
+            window.selection_moved.connect(self._on_selection_moved)
+            window.selection_finished.connect(self._on_selection_finished)
+            window.capture_canceled.connect(self._cancel_capture)
+            self._overlay_windows.append(window)
+
+    def _window_at_cursor(self) -> Optional[_ScreenOverlayWindow]:
+        cursor_screen = QGuiApplication.screenAt(QCursor.pos())
+        if cursor_screen is None:
+            return None
+        for window in self._overlay_windows:
+            if window.screen_geometry == cursor_screen.geometry():
+                return window
+        return None
+
+    def _on_selection_started(self, global_pos: QPoint) -> None:
+        self._is_selecting = True
+        self._origin = global_pos
+        self._current = global_pos
+        self._update_selection()
+
+    def _on_selection_moved(self, global_pos: QPoint) -> None:
+        if not self._is_selecting:
+            return
+        self._current = global_pos
+        self._update_selection()
+
+    def _on_selection_finished(self, global_pos: QPoint) -> None:
+        if not self._is_selecting:
+            return
+        self._is_selecting = False
+        self._current = global_pos
+        self._update_selection()
+
+        if self._selection_rect.width() < 5 or self._selection_rect.height() < 5:
+            self._cancel_capture()
+            return
+
+        self._hide_overlay_windows()
+        QApplication.processEvents()
+        result = self._capture_selected_region()
+
+        if result is None:
+            self.capture_canceled.emit()
+        else:
+            self.capture_completed.emit(result)
+
+    def _update_selection(self) -> None:
+        self._selection_rect = QRect(self._origin, self._current).normalized()
+        for window in self._overlay_windows:
+            window.set_selection_rect(self._selection_rect)
+
+    def _hide_overlay_windows(self) -> None:
+        for window in self._overlay_windows:
+            window.hide()
+
     def _capture_selected_region(self) -> Optional[CaptureResult]:
         """
-        使用 mss 抓取选区，并转换为 PIL Image / QPixmap。
+        抓取选区内容。选区使用全局逻辑坐标，
+        由 capture_region 内部按屏幕拆分 / 拼合。
         """
         return capture_region(self._selection_rect)
 
     def _cancel_capture(self) -> None:
         self._is_selecting = False
         self._selection_rect = QRect()
-        self.hide()
+        self._hide_overlay_windows()
         self.capture_canceled.emit()

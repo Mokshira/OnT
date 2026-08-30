@@ -25,6 +25,7 @@ from .config_manager import (
     ApiConfig,
     AppConfig,
     ConfigManager,
+    DEFAULT_CAPTURE_SHORTCUT,
     DEFAULT_OCR_PROMPT_TEMPLATE,
     DEFAULT_REFRESH_SHORTCUT,
     DEFAULT_TRANSLATION_PROMPT_TEMPLATE,
@@ -42,6 +43,18 @@ from .screenshot_tool import (
     capture_region,
 )
 from .stream_utils import StreamStartGate
+
+
+# 全局快捷键名称：同一管理器内的注册 / 查询 / 注销都以此为键。
+HOTKEY_REFRESH = "refresh"
+HOTKEY_CAPTURE = "capture"
+
+#: (热键名称, 对应配置字段, 默认键位) —— 全局快捷键与配置的唯一映射，
+#: 启动注册、保存事务与校验都以它为准，新增快捷键只需在此扩展。
+_GLOBAL_HOTKEY_FIELDS = (
+    (HOTKEY_REFRESH, "refresh_shortcut", DEFAULT_REFRESH_SHORTCUT),
+    (HOTKEY_CAPTURE, "capture_shortcut", DEFAULT_CAPTURE_SHORTCUT),
+)
 
 
 class AppController(QObject):
@@ -75,7 +88,7 @@ class AppController(QObject):
         self._models_fetch_url = ""
         self._last_clipboard_image_hash: Optional[str] = None
 
-        self._global_hotkey_manager = GlobalHotkeyManager(self.refresh_last_capture)
+        self._global_hotkey_manager = GlobalHotkeyManager()
         self._is_quitting = False
         self._quit_scheduled = False
         self._tray_icon: Optional[QSystemTrayIcon] = None
@@ -191,44 +204,59 @@ class AppController(QObject):
             self.close_selection_translation_area
         )
 
-    def _setup_shortcuts(self, shortcut_text: str) -> None:
-        """注册或切换全局快捷键；管理器内部保证失败时恢复旧注册。"""
+    def _setup_shortcuts(self, name: str, shortcut_text: str) -> None:
+        """注册或切换指定名称的全局快捷键；管理器内部保证失败时恢复旧注册。"""
         app = QApplication.instance()
         if app is not None:
             app.removeNativeEventFilter(self._global_hotkey_manager)
 
         try:
-            self._global_hotkey_manager.register_shortcut(shortcut_text)
+            callback = self._hotkey_callbacks()[name]
+            self._global_hotkey_manager.register_shortcut(name, shortcut_text, callback)
         finally:
             # 即使注册失败，也要恢复 native event filter；旧快捷键可能已被回滚。
             if app is not None:
                 app.installNativeEventFilter(self._global_hotkey_manager)
+
+    def _hotkey_callbacks(self) -> dict[str, Callable[[], None]]:
+        """热键名称 -> 触发的动作（绑定到当前控制器的实例方法）。"""
+        return {
+            HOTKEY_REFRESH: self.refresh_last_capture,
+            HOTKEY_CAPTURE: self.start_capture,
+        }
+
+    def _register_global_hotkeys(self, config: AppConfig) -> None:
+        """
+        注册全部全局快捷键。单个快捷键注册失败时回退默认键位重试一次；
+        仍失败则降级为“无该快捷键”继续启动（全局快捷键是增强功能，
+        不具备阻断启动的资格），并把失败原因交给用户。
+        """
+        for name, attr, default in _GLOBAL_HOTKEY_FIELDS:
+            try:
+                self._setup_shortcuts(name, getattr(config, attr))
+            except Exception:
+                setattr(config, attr, default)
+                self.main_window.set_config(config)
+                self.floating_window.apply_appearance_config(config)
+                try:
+                    self._setup_shortcuts(name, default)
+                except Exception as exc:
+                    # 默认键位同样可能被其他程序占用，此处若再次抛出会
+                    # 穿透 AppController.__init__ 与 main()（控制器在 try
+                    # 之外构造），导致打包版双击后无窗口、无提示，用户连改
+                    # 快捷键的机会都没有。这里降级为“无全局快捷键”继续启动。
+                    message = f"全局快捷键注册失败，可在「快捷键」页更换：{exc}"
+                    QTimer.singleShot(
+                        0,
+                        lambda: self.main_window.show_toast(message),
+                    )
 
     def _load_initial_config(self) -> None:
         config = self.config_manager.load()
         self.main_window.set_config(config)
         self.floating_window.apply_appearance_config(config)
 
-        try:
-            self._setup_shortcuts(config.refresh_shortcut)
-        except Exception:
-            config.refresh_shortcut = DEFAULT_REFRESH_SHORTCUT
-            self.main_window.set_config(config)
-            self.floating_window.apply_appearance_config(config)
-            try:
-                self._setup_shortcuts(config.refresh_shortcut)
-            except Exception as exc:
-                # 全局快捷键是增强功能，不具备阻断启动的资格。
-                # 默认键（Ctrl+Shift+R）同样可能被其他程序占用，此处若再次
-                # 抛出会穿透 AppController.__init__ 与 main()（控制器在 try
-                # 之外构造），导致打包版双击后无窗口、无提示，用户连改
-                # 快捷键的机会都没有。这里降级为“无全局快捷键”继续启动，
-                # 并把失败原因交给用户。
-                message = f"全局快捷键注册失败，可在「快捷键」页更换：{exc}"
-                QTimer.singleShot(
-                    0,
-                    lambda: self.main_window.show_toast(message),
-                )
+        self._register_global_hotkeys(config)
 
         # 缓存实际已加载并成功注册快捷键的生效配置。回退分支中的快捷键
         # 已改为默认值，因此后续范围化写盘会让磁盘与实际注册状态收敛。
@@ -297,28 +325,34 @@ class AppController(QObject):
         """
         事务性保存配置：
         1. 构建并验证新配置（不写盘）；
-        2. 尝试注册新快捷键；
-        3. 注册成功后才保存配置；
-        4. 任一步失败都恢复旧快捷键、旧磁盘配置和旧界面配置。
+        2. 逐个尝试注册有变化的全局快捷键；
+        3. 全部注册成功后才保存配置；
+        4. 任一步失败都恢复已切换的旧快捷键、旧磁盘配置和旧界面配置。
         """
         old_config = self.config_manager.load()
-        old_shortcut = self._global_hotkey_manager.current_shortcut
-        shortcut_changed = False
+        old_shortcuts = {
+            name: self._global_hotkey_manager.current_shortcut(name)
+            for name, _, _ in _GLOBAL_HOTKEY_FIELDS
+        }
+        normalized_old_texts: dict[str, str] = {}
+        switched_names: list[str] = []
 
         try:
             new_config = self._build_config_from_ui()
             self._validate_config(new_config, allow_empty_api_for_save=True)
 
-            normalized_new_shortcut = GlobalHotkeyManager._normalize_shortcut_text(
-                new_config.refresh_shortcut
-            )
-            normalized_old_shortcut = GlobalHotkeyManager._normalize_shortcut_text(
-                old_shortcut or old_config.refresh_shortcut
-            )
+            for name, attr, default in _GLOBAL_HOTKEY_FIELDS:
+                normalized_new_text = GlobalHotkeyManager._normalize_shortcut_text(
+                    getattr(new_config, attr)
+                )
+                normalized_old_text = GlobalHotkeyManager._normalize_shortcut_text(
+                    old_shortcuts[name] or getattr(old_config, attr) or default
+                )
+                normalized_old_texts[name] = normalized_old_text
 
-            if normalized_new_shortcut != normalized_old_shortcut:
-                self._setup_shortcuts(normalized_new_shortcut)
-                shortcut_changed = True
+                if normalized_new_text != normalized_old_text:
+                    self._setup_shortcuts(name, normalized_new_text)
+                    switched_names.append(name)
 
             # 快捷键已切换成功，此时才允许写盘。
             self.config_manager.save(new_config)
@@ -329,9 +363,10 @@ class AppController(QObject):
         except Exception as exc:
             rollback_errors: list[str] = []
 
-            if shortcut_changed:
+            # 仅回滚已经切换过的快捷键，未动过的保持原注册状态。
+            for name in switched_names:
                 try:
-                    self._setup_shortcuts(normalized_old_shortcut)
+                    self._setup_shortcuts(name, normalized_old_texts[name])
                 except Exception as rollback_exc:
                     rollback_errors.append(f"旧快捷键恢复失败：{rollback_exc}")
 
@@ -797,7 +832,7 @@ class AppController(QObject):
                 pass
 
         try:
-            self._global_hotkey_manager.unregister_shortcut()
+            self._global_hotkey_manager.unregister_all()
         except Exception:
             pass
 
@@ -1197,21 +1232,33 @@ class AppController(QObject):
                 if not config.target_language.strip():
                     raise ValueError("目标语言不能为空。")
 
-        shortcut_text = GlobalHotkeyManager._normalize_shortcut_text(
-            config.refresh_shortcut
-        )
-        if not shortcut_text:
-            raise ValueError("刷新框选区域快捷键不能为空。")
+        normalized_shortcuts: dict[str, str] = {}
+        for attr, label in (
+            ("refresh_shortcut", "刷新框选区域"),
+            ("capture_shortcut", "开始框选"),
+        ):
+            shortcut_text = GlobalHotkeyManager._normalize_shortcut_text(
+                getattr(config, attr)
+            )
+            if not shortcut_text:
+                raise ValueError(f"{label}快捷键不能为空。")
 
-        shortcut = QKeySequence(shortcut_text)
-        if shortcut.isEmpty():
-            raise ValueError("刷新框选区域快捷键格式无效。")
+            shortcut = QKeySequence(shortcut_text)
+            if shortcut.isEmpty():
+                raise ValueError(f"{label}快捷键格式无效。")
 
-        GlobalHotkeyManager._parse_qt_shortcut(shortcut_text)
+            GlobalHotkeyManager._parse_qt_shortcut(shortcut_text)
+            normalized_shortcuts[attr] = shortcut_text
+
+        if (
+            normalized_shortcuts["refresh_shortcut"]
+            == normalized_shortcuts["capture_shortcut"]
+        ):
+            raise ValueError("开始框选快捷键不能与刷新框选区域快捷键相同。")
 
     def __del__(self) -> None:
         try:
-            self._global_hotkey_manager.unregister_shortcut()
+            self._global_hotkey_manager.unregister_all()
         except Exception:
             pass
 

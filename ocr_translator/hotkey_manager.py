@@ -2,39 +2,65 @@ from __future__ import annotations
 
 import ctypes
 from ctypes import wintypes
-from typing import Optional
+from dataclasses import dataclass
+from typing import Callable, Optional
 
 from PyQt6.QtCore import QAbstractNativeEventFilter
 
 
-class GlobalHotkeyManager(QAbstractNativeEventFilter):
-    HOTKEY_ID = 1001
-    WM_HOTKEY = 0x0312
+@dataclass
+class _HotkeyBinding:
+    """一个已注册全局快捷键的完整状态。"""
 
-    def __init__(self, callback) -> None:
+    hotkey_id: int
+    shortcut: str
+    callback: Callable[[], None]
+
+
+class GlobalHotkeyManager(QAbstractNativeEventFilter):
+    """
+    Windows 全局快捷键管理器，可同时管理多个命名快捷键。
+
+    每个快捷键占用独立的 RegisterHotKey ID；WM_HOTKEY 消息按
+    wParam 中的 ID 分发到对应回调。
+    """
+
+    WM_HOTKEY = 0x0312
+    FIRST_HOTKEY_ID = 1001
+
+    def __init__(self) -> None:
         super().__init__()
-        self.callback = callback
-        self._registered = False
-        self._current_shortcut = ""
+        # name -> binding；_bindings_by_id 是其按 hotkey_id 的反查索引。
+        self._bindings: dict[str, _HotkeyBinding] = {}
+        self._bindings_by_id: dict[int, _HotkeyBinding] = {}
+        self._next_hotkey_id = self.FIRST_HOTKEY_ID
 
     def nativeEventFilter(self, event_type, message):
         if event_type != b"windows_generic_MSG":
             return False, 0
 
         msg = wintypes.MSG.from_address(int(message))
-        if msg.message == self.WM_HOTKEY and msg.wParam == self.HOTKEY_ID:
-            self.callback()
-            return True, 0
+        if msg.message == self.WM_HOTKEY:
+            binding = self._bindings_by_id.get(int(msg.wParam))
+            if binding is not None:
+                binding.callback()
+                return True, 0
 
         return False, 0
 
-    @property
-    def current_shortcut(self) -> str:
-        return self._current_shortcut
+    def current_shortcut(self, name: str) -> str:
+        """返回指定名称当前已注册的快捷键文本；未注册时返回空串。"""
+        binding = self._bindings.get(name)
+        return binding.shortcut if binding is not None else ""
 
-    def register_shortcut(self, shortcut_text: str) -> None:
+    def register_shortcut(
+        self,
+        name: str,
+        shortcut_text: str,
+        callback: Callable[[], None],
+    ) -> None:
         """
-        事务性切换全局快捷键。
+        事务性注册 / 切换名为 name 的全局快捷键。
 
         先完成格式解析，再注销旧快捷键并尝试注册新快捷键；如果注册失败，
         会立即恢复旧快捷键，避免应用进入“没有可用快捷键”的状态。
@@ -45,32 +71,40 @@ class GlobalHotkeyManager(QAbstractNativeEventFilter):
 
         # 在动旧注册前先完成全部格式验证。
         modifier, vk = self._parse_qt_shortcut(normalized)
-        if self._registered and normalized == self._current_shortcut:
+
+        old_binding = self._bindings.get(name)
+        if (
+            old_binding is not None
+            and old_binding.shortcut == normalized
+            and old_binding.callback == callback
+        ):
             return
 
-        old_shortcut = self._current_shortcut if self._registered else ""
-        self.unregister_shortcut()
+        old_shortcut = old_binding.shortcut if old_binding is not None else ""
+        # ID 按名称保持稳定：重新注册复用原 ID，新名称分配新 ID。
+        hotkey_id = (
+            old_binding.hotkey_id if old_binding is not None else self._next_hotkey_id
+        )
+
+        self.unregister_shortcut(name)
 
         user32 = ctypes.windll.user32
-        success = user32.RegisterHotKey(None, self.HOTKEY_ID, modifier, vk)
+        success = user32.RegisterHotKey(None, hotkey_id, modifier, vk)
         if success:
-            self._registered = True
-            self._current_shortcut = normalized
+            if old_binding is None:
+                self._next_hotkey_id += 1
+            binding = _HotkeyBinding(hotkey_id, normalized, callback)
+            self._bindings[name] = binding
+            self._bindings_by_id[hotkey_id] = binding
             return
 
         restore_error = ""
-        if old_shortcut:
+        if old_binding is not None:
             try:
                 old_modifier, old_vk = self._parse_qt_shortcut(old_shortcut)
-                restored = user32.RegisterHotKey(
-                    None,
-                    self.HOTKEY_ID,
-                    old_modifier,
-                    old_vk,
-                )
-                if restored:
-                    self._registered = True
-                    self._current_shortcut = old_shortcut
+                if user32.RegisterHotKey(None, hotkey_id, old_modifier, old_vk):
+                    self._bindings[name] = old_binding
+                    self._bindings_by_id[hotkey_id] = old_binding
                 else:
                     restore_error = "，且旧快捷键恢复失败"
             except Exception:
@@ -80,11 +114,15 @@ class GlobalHotkeyManager(QAbstractNativeEventFilter):
             f"全局快捷键注册失败：{normalized}。该快捷键可能已被其他程序占用{restore_error}。"
         )
 
-    def unregister_shortcut(self) -> None:
-        if self._registered:
-            ctypes.windll.user32.UnregisterHotKey(None, self.HOTKEY_ID)
-            self._registered = False
-            self._current_shortcut = ""
+    def unregister_shortcut(self, name: str) -> None:
+        binding = self._bindings.pop(name, None)
+        if binding is not None:
+            self._bindings_by_id.pop(binding.hotkey_id, None)
+            ctypes.windll.user32.UnregisterHotKey(None, binding.hotkey_id)
+
+    def unregister_all(self) -> None:
+        for name in list(self._bindings):
+            self.unregister_shortcut(name)
 
     @staticmethod
     def _normalize_shortcut_text(shortcut_text: str) -> str:

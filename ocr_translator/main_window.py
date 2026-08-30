@@ -31,6 +31,7 @@ from .config_manager import (
     ApiConfig,
     AppConfig,
     DEFAULT_API_PROFILE_NAME,
+    DEFAULT_CAPTURE_SHORTCUT,
     DEFAULT_OCR_PROMPT_TEMPLATE,
     DEFAULT_REFRESH_SHORTCUT,
     DEFAULT_TRANSLATION_PROMPT_TEMPLATE,
@@ -579,6 +580,8 @@ class MainWindow(QMainWindow):
         self.prompt_label = pages.prompt_label
         self.refresh_shortcut_input = pages.refresh_shortcut_input
         self.refresh_shortcut_hint_label = pages.refresh_shortcut_hint_label
+        self.capture_shortcut_input = pages.capture_shortcut_input
+        self.capture_shortcut_hint_label = pages.capture_shortcut_hint_label
 
         # 每个设置页底部都有一个「保存设置」按钮；这个不可见的代理按钮把它们
         # 汇聚成 AppController 一直使用的单一 save_button 入口。
@@ -1053,13 +1056,15 @@ class MainWindow(QMainWindow):
             if widget is not None:
                 widget.deleteLater()
 
+        # 概览卡片文案是「按下截图快捷键开始识别 / 框选画面区域」，
+        # 这里展示的正是开始框选快捷键；刷新快捷键在「快捷键」页设置。
         shortcut = (
-            self.refresh_shortcut_input.keySequence().toString().strip()
-            or DEFAULT_REFRESH_SHORTCUT
+            self.capture_shortcut_input.keySequence().toString().strip()
+            or DEFAULT_CAPTURE_SHORTCUT
         )
         keys = [part.strip() for part in shortcut.split("+") if part.strip()]
         if not keys:
-            keys = [DEFAULT_REFRESH_SHORTCUT]
+            keys = [DEFAULT_CAPTURE_SHORTCUT]
 
         for index, key in enumerate(keys):
             if index:
@@ -1156,6 +1161,9 @@ class MainWindow(QMainWindow):
         self.refresh_shortcut_input.setKeySequence(
             config.refresh_shortcut or DEFAULT_REFRESH_SHORTCUT
         )
+        self.capture_shortcut_input.setKeySequence(
+            config.capture_shortcut or DEFAULT_CAPTURE_SHORTCUT
+        )
         self.switch_config_role(self._active_config_role, save_current=False)
         self._refresh_shortcut_badges()
         self._refresh_overview_status()
@@ -1184,6 +1192,10 @@ class MainWindow(QMainWindow):
             .toString()
             .strip()
             or DEFAULT_REFRESH_SHORTCUT,
+            capture_shortcut=self.capture_shortcut_input.keySequence()
+            .toString()
+            .strip()
+            or DEFAULT_CAPTURE_SHORTCUT,
         )
         config.ensure_valid_state()
         return config

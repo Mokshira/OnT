@@ -12,11 +12,23 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PROJECT_ROOT))
 
 from ocr_translator.api_utils import normalize_base_url
-from ocr_translator.config_manager import ApiConfig, AppConfig, ConfigManager
+from ocr_translator.config_manager import (
+    ApiConfig,
+    AppConfig,
+    ConfigManager,
+    DEFAULT_CAPTURE_SHORTCUT,
+    DEFAULT_REFRESH_SHORTCUT,
+)
 
 
 CONTROLLER_PATH = PROJECT_ROOT / "ocr_translator" / "app_controller.py"
 MAIN_WINDOW_PATH = PROJECT_ROOT / "ocr_translator" / "main_window.py"
+
+# 与 app_controller 模块级常量保持一致（测试不导入整个控制器，只注入数据）。
+GLOBAL_HOTKEY_FIELDS = (
+    ("refresh", "refresh_shortcut", DEFAULT_REFRESH_SHORTCUT),
+    ("capture", "capture_shortcut", DEFAULT_CAPTURE_SHORTCUT),
+)
 
 
 class FakeGlobalHotkeyManager:
@@ -61,6 +73,7 @@ def _load_method(
         "AppConfig": AppConfig,
         "Callable": Callable,
         "GlobalHotkeyManager": FakeGlobalHotkeyManager,
+        "_GLOBAL_HOTKEY_FIELDS": GLOBAL_HOTKEY_FIELDS,
         "copy": copy,
         "normalize_base_url": normalize_base_url,
     }
@@ -182,6 +195,16 @@ class ControllerHarness:
         self.messages.append((title, message))
 
 
+class FakeRegisteredHotkeys:
+    """模拟 GlobalHotkeyManager 的已注册状态（按名称记录快捷键）。"""
+
+    def __init__(self, shortcuts: dict[str, str]) -> None:
+        self.shortcuts = dict(shortcuts)
+
+    def current_shortcut(self, name: str) -> str:
+        return self.shortcuts.get(name, "")
+
+
 class ConfigConsumer:
     def __init__(self) -> None:
         self.applied: list[AppConfig] = []
@@ -198,26 +221,27 @@ class SaveControllerHarness(ControllerHarness):
         super().__init__(copy.deepcopy(old_config))
         self.config_manager = TransactionConfigManager(old_config)
         self._ui_config = copy.deepcopy(new_config)
-        self._global_hotkey_manager = type(
-            "HotkeyState",
-            (),
-            {"current_shortcut": old_config.refresh_shortcut},
-        )()
+        self._global_hotkey_manager = FakeRegisteredHotkeys(
+            {
+                "refresh": old_config.refresh_shortcut,
+                "capture": old_config.capture_shortcut,
+            }
+        )
         self.main_window = ConfigConsumer()
         self.floating_window = ConfigConsumer()
         self.errors: list[tuple[str, str]] = []
-        self.shortcut_calls: list[str] = []
-        self.fail_registration = False
+        self.shortcut_calls: list[tuple[str, str]] = []
+        self.fail_registration_names: set[str] = set()
 
     def _build_config_from_ui(self) -> AppConfig:
         return copy.deepcopy(self._ui_config)
 
-    def _setup_shortcuts(self, shortcut_text: str) -> None:
-        self.shortcut_calls.append(shortcut_text)
-        if self.fail_registration:
-            self.fail_registration = False
+    def _setup_shortcuts(self, name: str, shortcut_text: str) -> None:
+        self.shortcut_calls.append((name, shortcut_text))
+        if name in self.fail_registration_names:
+            self.fail_registration_names.discard(name)
             raise RuntimeError("registration failed")
-        self._global_hotkey_manager.current_shortcut = shortcut_text
+        self._global_hotkey_manager.shortcuts[name] = shortcut_text
 
     def _show_error(self, title: str, message: str) -> None:
         self.errors.append((title, message))
@@ -378,10 +402,14 @@ class PersistenceBehaviorTests(unittest.TestCase):
 
         controller.save_config()
 
-        self.assertEqual(controller.shortcut_calls, ["Ctrl+Shift+T"])
+        self.assertEqual(controller.shortcut_calls, [("refresh", "Ctrl+Shift+T")])
         self.assertEqual(
-            controller._global_hotkey_manager.current_shortcut,
+            controller._global_hotkey_manager.current_shortcut("refresh"),
             "Ctrl+Shift+T",
+        )
+        self.assertEqual(
+            controller._global_hotkey_manager.current_shortcut("capture"),
+            "Ctrl+Shift+A",
         )
         self.assertEqual(
             controller.config_manager.disk_config.refresh_shortcut,
@@ -391,18 +419,42 @@ class PersistenceBehaviorTests(unittest.TestCase):
         self.assertEqual(controller._persisted_config.ocr_prompt_template, "new prompt")
         self.assertEqual(controller.errors, [])
 
+    def test_save_transaction_updates_capture_shortcut_only(self) -> None:
+        old_config = _saved_config()
+        new_config = copy.deepcopy(old_config)
+        new_config.capture_shortcut = "Ctrl+Shift+X"
+        controller = SaveControllerHarness(old_config, new_config)
+
+        controller.save_config()
+
+        self.assertEqual(controller.shortcut_calls, [("capture", "Ctrl+Shift+X")])
+        self.assertEqual(
+            controller._global_hotkey_manager.current_shortcut("capture"),
+            "Ctrl+Shift+X",
+        )
+        self.assertEqual(
+            controller._global_hotkey_manager.current_shortcut("refresh"),
+            "Ctrl+Shift+R",
+        )
+        self.assertEqual(
+            controller.config_manager.disk_config.capture_shortcut,
+            "Ctrl+Shift+X",
+        )
+        self.assertEqual(controller._persisted_config.capture_shortcut, "Ctrl+Shift+X")
+        self.assertEqual(controller.errors, [])
+
     def test_save_transaction_registration_failure_restores_disk_and_cache(self) -> None:
         old_config = _saved_config()
         new_config = copy.deepcopy(old_config)
         new_config.refresh_shortcut = "Ctrl+Shift+T"
         controller = SaveControllerHarness(old_config, new_config)
-        controller.fail_registration = True
+        controller.fail_registration_names = {"refresh"}
 
         controller.save_config()
 
         self.assertEqual(controller.config_manager.saved, [])
         self.assertEqual(
-            controller._global_hotkey_manager.current_shortcut,
+            controller._global_hotkey_manager.current_shortcut("refresh"),
             "Ctrl+Shift+R",
         )
         self.assertEqual(
@@ -411,6 +463,56 @@ class PersistenceBehaviorTests(unittest.TestCase):
         )
         self.assertEqual(controller._persisted_config.refresh_shortcut, "Ctrl+Shift+R")
         self.assertEqual(controller.main_window.applied[-1].refresh_shortcut, "Ctrl+Shift+R")
+        self.assertTrue(controller.errors)
+
+    def test_save_transaction_capture_failure_restores_disk_and_cache(self) -> None:
+        old_config = _saved_config()
+        new_config = copy.deepcopy(old_config)
+        new_config.capture_shortcut = "Ctrl+Shift+X"
+        controller = SaveControllerHarness(old_config, new_config)
+        controller.fail_registration_names = {"capture"}
+
+        controller.save_config()
+
+        self.assertEqual(controller.config_manager.saved, [])
+        self.assertEqual(
+            controller._global_hotkey_manager.current_shortcut("capture"),
+            "Ctrl+Shift+A",
+        )
+        self.assertEqual(
+            controller.config_manager.disk_config.capture_shortcut,
+            "Ctrl+Shift+A",
+        )
+        self.assertEqual(controller._persisted_config.capture_shortcut, "Ctrl+Shift+A")
+        self.assertTrue(controller.errors)
+
+    def test_save_transaction_second_hotkey_failure_rolls_back_first(self) -> None:
+        old_config = _saved_config()
+        new_config = copy.deepcopy(old_config)
+        new_config.refresh_shortcut = "Ctrl+Shift+T"
+        new_config.capture_shortcut = "Ctrl+Shift+X"
+        controller = SaveControllerHarness(old_config, new_config)
+        controller.fail_registration_names = {"capture"}
+
+        controller.save_config()
+
+        self.assertEqual(
+            controller.shortcut_calls,
+            [
+                ("refresh", "Ctrl+Shift+T"),
+                ("capture", "Ctrl+Shift+X"),
+                ("refresh", "Ctrl+Shift+R"),
+            ],
+        )
+        self.assertEqual(
+            controller._global_hotkey_manager.current_shortcut("refresh"),
+            "Ctrl+Shift+R",
+        )
+        self.assertEqual(
+            controller._global_hotkey_manager.current_shortcut("capture"),
+            "Ctrl+Shift+A",
+        )
+        self.assertEqual(controller.config_manager.saved, [])
         self.assertTrue(controller.errors)
 
     def test_save_transaction_disk_failure_rolls_back_registered_shortcut(self) -> None:
@@ -424,10 +526,10 @@ class PersistenceBehaviorTests(unittest.TestCase):
 
         self.assertEqual(
             controller.shortcut_calls,
-            ["Ctrl+Shift+T", "Ctrl+Shift+R"],
+            [("refresh", "Ctrl+Shift+T"), ("refresh", "Ctrl+Shift+R")],
         )
         self.assertEqual(
-            controller._global_hotkey_manager.current_shortcut,
+            controller._global_hotkey_manager.current_shortcut("refresh"),
             "Ctrl+Shift+R",
         )
         self.assertEqual(
