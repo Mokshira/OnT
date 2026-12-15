@@ -35,12 +35,15 @@ from .config_manager import (
     DEFAULT_OCR_PROMPT_TEMPLATE,
     DEFAULT_REFRESH_SHORTCUT,
     DEFAULT_TRANSLATION_PROMPT_TEMPLATE,
+    normalize_reasoning_effort,
 )
 from .floating_window import render_markdown_preserving_line_breaks
 from .settings_pages import SettingsPages
 from .theme import (
     CONTENT_MARGIN,
+    INK_3,
     NAV_ITEM_SPACING,
+    PAGE_PADDING,
     SIDEBAR_COLLAPSED_WIDTH,
     SIDEBAR_TOGGLE_BOTTOM_MARGIN,
     SIDEBAR_TOGGLE_HEIGHT,
@@ -50,22 +53,26 @@ from .theme import (
     SIDEBAR_WIDTH,
     TOAST_BOTTOM_OFFSET,
     apply_window_theme,
+    make_font,
 )
 from .ui_widgets import (
+    ElidedLabel,
     KbdBadge,
     Pill,
     SidebarNavButton,
     SidebarToggleButton,
     ToggleSwitch,
     apply_line_height,
+    icon_label,
     refresh_widget_style,
+    set_button_icon,
 )
 
 
 class MainWindow(QMainWindow):
     closing = pyqtSignal(object)
 
-    #: 左侧导航（新 UI）：设置不再是弹窗，而是与概览/结果平级的页面。
+    #: Settings stay alongside overview/results in the native window.
     NAV_ITEMS = (
         ("overview", "概览"),
         ("results", "识别结果"),
@@ -75,7 +82,7 @@ class MainWindow(QMainWindow):
         ("about", "关于"),
     )
     SETTINGS_PAGE_KEYS = ("api", "prompt", "shortcut", "about")
-    #: 设计稿 .result-output 的行高（1.7 → 170%）
+    #: QTextDocument's proportional line-height equivalent of 1.7.
     RESULT_LINE_HEIGHT_PERCENT = 170
 
     def __init__(self) -> None:
@@ -94,10 +101,13 @@ class MainWindow(QMainWindow):
         self._ocr_result_text = ""
         self._ocr_stream_parts: list[str] = []
         self._is_ocr_streaming = False
+        self._ocr_stream_character_count = 0
         self._preview_source_pixmap = QPixmap()
         self._is_config_drawer_open = False
         self._current_page_key = ""
         self._is_sidebar_collapsed = False
+        self._is_models_fetching = False
+        self._profile_config_buttons: dict[str, QPushButton] = {}
         self._nav_buttons: dict[str, SidebarNavButton] = {}
         self._page_indices: dict[str, int] = {}
         self._page_animation: QPropertyAnimation | None = None
@@ -110,12 +120,13 @@ class MainWindow(QMainWindow):
         self._setup_ui()
         apply_window_theme(self)
         self.switch_config_role("ocr", save_current=False)
+        self._refresh_shortcut_badges()
         self.show_page("overview", animate=False)
 
     def _setup_window(self) -> None:
         self.setObjectName("MainWindow")
         self.setWindowTitle("OCR 与翻译助手")
-        self.resize(1040, 680)
+        self.resize(1120, 760)
         self.setMinimumSize(900, 560)
 
     def _setup_ui(self) -> None:
@@ -162,8 +173,7 @@ class MainWindow(QMainWindow):
         content_layout.addWidget(content_card)
         root_layout.addWidget(content_area, 1)
 
-        # 新 UI：收起按钮固定在侧边栏内部的右下角，不再压在分隔线上。
-        # 它是侧边栏的浮层子控件（不进入布局），随侧边栏尺寸变化重新定位。
+        # Keep the sidebar control inside its rail and outside page layouts.
         self.sidebar_toggle_button = SidebarToggleButton(self.sidebar)
         # 按钮靠下对齐、提示条靠内容卡片对齐，而 QMainWindow.resizeEvent 触发时
         # 子控件几何信息可能还是旧值，所以直接监听它们自己的 Resize 事件。
@@ -189,20 +199,42 @@ class MainWindow(QMainWindow):
         sidebar.setFixedWidth(SIDEBAR_WIDTH)
 
         layout = QVBoxLayout(sidebar)
-        layout.setContentsMargins(16, 18, 16, 16)
+        layout.setContentsMargins(16, 24, 16, 24)
         layout.setSpacing(0)
         self._sidebar_layout = layout
 
+        self.brand_row = QWidget()
+        self.brand_row.setObjectName("BrandRow")
+        brand_layout = QHBoxLayout(self.brand_row)
+        brand_layout.setContentsMargins(8, 0, 8, 0)
+        brand_layout.setSpacing(8)
+        self.brand_mark = icon_label("brand", "#ffffff", 20)
+        self.brand_mark.setObjectName("BrandMark")
+        self.brand_mark.setFixedSize(40, 40)
+        brand_layout.addWidget(self.brand_mark)
+
+        self.brand_copy = QWidget()
+        self.brand_copy.setObjectName("FieldGroup")
+        copy_layout = QVBoxLayout(self.brand_copy)
+        copy_layout.setContentsMargins(0, 0, 0, 0)
+        copy_layout.setSpacing(0)
         self.brand_label = QLabel("OnT")
         self.brand_label.setObjectName("AppBrand")
-        self.brand_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        # 设计稿 .app-brand 的 letter-spacing 是 -0.045em（26px 字号约 -1.2px），
-        # QSS 无法表达字距，只能在 QFont 上设。
-        brand_font = QFont(self.brand_label.font())
-        brand_font.setLetterSpacing(QFont.SpacingType.AbsoluteSpacing, -1.2)
+        brand_font = make_font(22, QFont.Weight.DemiBold)
+        brand_font.setLetterSpacing(QFont.SpacingType.AbsoluteSpacing, -0.5)
         self.brand_label.setFont(brand_font)
-        layout.addWidget(self.brand_label)
-        layout.addSpacing(20)
+        brand_detail = QLabel("识别与翻译")
+        brand_detail.setObjectName("BrandDetail")
+        copy_layout.addWidget(self.brand_label)
+        copy_layout.addWidget(brand_detail)
+        brand_layout.addWidget(self.brand_copy, 1)
+        layout.addWidget(self.brand_row)
+        layout.addSpacing(32)
+
+        self.navigation_label = QLabel("工作区")
+        self.navigation_label.setObjectName("NavigationLabel")
+        layout.addWidget(self.navigation_label)
+        layout.addSpacing(8)
 
         nav_container = QWidget()
         nav_container.setObjectName("SidebarNav")
@@ -211,21 +243,29 @@ class MainWindow(QMainWindow):
         nav_layout.setSpacing(NAV_ITEM_SPACING)
         self._nav_layout = nav_layout
 
+        self.settings_navigation_label = QLabel("设置")
+        self.settings_navigation_label.setObjectName("NavigationLabel")
         for key, text in self.NAV_ITEMS:
+            if key == "api":
+                nav_layout.addSpacing(16)
+                nav_layout.addWidget(self.settings_navigation_label)
             button = SidebarNavButton(key, text)
             nav_layout.addWidget(button)
             self._nav_buttons[key] = button
 
         layout.addWidget(nav_container)
         layout.addStretch(1)
+        self.sidebar_footer = QLabel("屏幕框选 · 剪贴板图片")
+        self.sidebar_footer.setObjectName("BrandDetail")
+        layout.addWidget(self.sidebar_footer)
+        layout.addSpacing(48)
         return sidebar
 
     def _update_sidebar_toggle_position(self, sidebar_width: int | None = None) -> None:
         if not hasattr(self, "sidebar_toggle_button"):
             return
         width = self.sidebar.width() if sidebar_width is None else int(sidebar_width)
-        # 新 UI：按钮完全落在侧边栏内部的右下角（坐标相对侧边栏）。
-        # 展开时距右 16px，收起后窄栏只剩 52px，距右收到 8px 才能居中。
+        # Position in sidebar-local coordinates; the 64px rail centers a 32px control.
         margin_right = (
             SIDEBAR_TOGGLE_MARGIN_COLLAPSED
             if self._is_sidebar_collapsed
@@ -259,9 +299,13 @@ class MainWindow(QMainWindow):
 
         self.sidebar.setProperty("collapsed", collapsed)
         refresh_widget_style(self.sidebar)
-        self.brand_label.setVisible(not collapsed)
+        self.brand_copy.setVisible(not collapsed)
+        self.brand_row.layout().setContentsMargins(*((0, 0, 0, 0) if collapsed else (8, 0, 8, 0)))
+        self.navigation_label.setVisible(not collapsed)
+        self.settings_navigation_label.setVisible(not collapsed)
+        self.sidebar_footer.setVisible(not collapsed)
         self._sidebar_layout.setContentsMargins(
-            *((8, 18, 8, 16) if collapsed else (16, 18, 16, 16))
+            *((12, 24, 12, 24) if collapsed else (16, 24, 16, 24))
         )
         for button in self._nav_buttons.values():
             button.setCollapsed(collapsed)
@@ -300,7 +344,7 @@ class MainWindow(QMainWindow):
         viewport = QWidget()
         viewport.setObjectName("ContentViewport")
         content_layout = QVBoxLayout(viewport)
-        content_layout.setContentsMargins(26, 24, 26, 26)
+        content_layout.setContentsMargins(PAGE_PADDING, PAGE_PADDING, PAGE_PADDING, PAGE_PADDING)
         content_layout.setSpacing(0)
         scroll.setWidget(viewport)
 
@@ -309,7 +353,6 @@ class MainWindow(QMainWindow):
 
     def _page_header(
         self,
-        eyebrow_text: str,
         title_text: str,
         description_text: str,
         actions: list[QPushButton] | None = None,
@@ -318,23 +361,20 @@ class MainWindow(QMainWindow):
         header.setObjectName("ContentViewport")
         header_layout = QHBoxLayout(header)
         header_layout.setContentsMargins(0, 0, 0, 0)
-        header_layout.setSpacing(12)
+        header_layout.setSpacing(16)
 
         labels = QWidget()
         labels.setObjectName("ContentViewport")
         labels_layout = QVBoxLayout(labels)
         labels_layout.setContentsMargins(0, 0, 0, 0)
-        labels_layout.setSpacing(4)
+        labels_layout.setSpacing(8)
 
-        eyebrow = QLabel(eyebrow_text)
-        eyebrow.setObjectName("Eyebrow")
         title = QLabel(title_text)
         title.setObjectName("PageTitle")
         description = QLabel(description_text)
         description.setObjectName("PageDescription")
         description.setWordWrap(True)
 
-        labels_layout.addWidget(eyebrow)
         labels_layout.addWidget(title)
         labels_layout.addWidget(description)
         header_layout.addWidget(labels, 1)
@@ -355,62 +395,82 @@ class MainWindow(QMainWindow):
         page, layout = self._new_content_page()
 
         self.capture_button = QPushButton("开始框选")
-        # 新 UI：概览页标题栏的两个操作统一为中性浅色按钮（.overview-head-actions），
-        # 不再把「开始框选」做成黑底主按钮。
-        self.capture_button.setObjectName("OverviewHeadButton")
+        self.capture_button.setProperty("variant", "primary")
         self.capture_button.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.capture_button.setMinimumWidth(96)
-        self.capture_button.setToolTip("打开截图选区工具")
+        self.capture_button.setMinimumWidth(128)
+        self.capture_button.setToolTip("框选屏幕区域，使用已保存的服务配置处理")
+        set_button_icon(self.capture_button, "capture", "#ffffff")
 
-        self.clipboard_button = QPushButton("剪贴板自动处理：已关闭")
-        self.clipboard_button.setObjectName("OverviewHeadButton")
+        self.clipboard_button = QPushButton("剪贴板监听：关闭")
+        self.clipboard_button.setObjectName("ClipboardButton")
         self.clipboard_button.setCheckable(True)
         self.clipboard_button.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.clipboard_button.setToolTip("监控剪贴板中的图片并自动识别")
+        self.clipboard_button.setToolTip("自动处理剪贴板中的新图片")
+        set_button_icon(self.clipboard_button, "clipboard")
 
         layout.addWidget(
             self._page_header(
-                "OVERVIEW",
                 "概览",
-                "查看服务状态，并从这里开始一次截图识别。",
-                [self.clipboard_button, self.capture_button],
+                "从屏幕或剪贴板获取文字。",
+                [self.clipboard_button],
             )
         )
-        layout.addSpacing(24)
+        layout.addSpacing(32)
 
-        hint_card = QFrame()
-        hint_card.setObjectName("HintCard")
-        hint_layout = QHBoxLayout(hint_card)
-        hint_layout.setContentsMargins(16, 14, 16, 14)
-        hint_layout.setSpacing(16)
+        capture_panel = QFrame()
+        capture_panel.setObjectName("CapturePanel")
+        capture_layout = QVBoxLayout(capture_panel)
+        capture_layout.setContentsMargins(24, 24, 24, 24)
+        capture_layout.setSpacing(24)
+        capture_top = QHBoxLayout()
+        capture_top.setSpacing(16)
+        capture_icon = icon_label("capture", INK_3, 24)
+        capture_icon.setObjectName("CaptureIcon")
+        capture_icon.setFixedSize(48, 48)
+        capture_top.addWidget(capture_icon)
+        capture_copy = QWidget()
+        capture_copy.setObjectName("FieldGroup")
+        copy_layout = QVBoxLayout(capture_copy)
+        copy_layout.setContentsMargins(0, 0, 0, 0)
+        copy_layout.setSpacing(8)
+        title = QLabel("框选屏幕区域")
+        title.setObjectName("CaptureTitle")
+        detail = QLabel("在任意应用中拖动选区，提取原文或查看翻译。")
+        detail.setObjectName("CardDetail")
+        detail.setWordWrap(True)
+        copy_layout.addWidget(title)
+        copy_layout.addWidget(detail)
+        capture_top.addWidget(capture_copy, 1)
+        capture_layout.addLayout(capture_top)
 
-        hint_copy = QWidget()
-        hint_copy.setObjectName("ContentViewport")
-        hint_copy_layout = QVBoxLayout(hint_copy)
-        hint_copy_layout.setContentsMargins(0, 0, 0, 0)
-        hint_copy_layout.setSpacing(3)
-        hint_title = QLabel("按下截图快捷键开始识别")
-        hint_title.setObjectName("CardTitle")
-        hint_detail = QLabel("在任意应用中框选需要处理的画面区域")
-        hint_detail.setObjectName("CardDetail")
-        hint_copy_layout.addWidget(hint_title)
-        hint_copy_layout.addWidget(hint_detail)
-
+        capture_bottom = QHBoxLayout()
+        capture_bottom.setSpacing(8)
+        shortcut_hint = QLabel("全局快捷键")
+        shortcut_hint.setObjectName("Hint")
+        capture_bottom.addWidget(shortcut_hint)
         self.shortcut_kbd_container = QWidget()
         self.shortcut_kbd_container.setObjectName("ContentViewport")
         self.shortcut_kbd_layout = QHBoxLayout(self.shortcut_kbd_container)
         self.shortcut_kbd_layout.setContentsMargins(0, 0, 0, 0)
-        self.shortcut_kbd_layout.setSpacing(5)
+        self.shortcut_kbd_layout.setSpacing(4)
+        capture_bottom.addWidget(self.shortcut_kbd_container)
+        capture_bottom.addStretch(1)
+        capture_bottom.addWidget(self.capture_button)
+        capture_layout.addLayout(capture_bottom)
+        layout.addWidget(capture_panel)
+        layout.addSpacing(32)
 
-        hint_layout.addWidget(hint_copy, 1)
-        hint_layout.addWidget(self.shortcut_kbd_container)
-        layout.addWidget(hint_card)
-        layout.addSpacing(24)
-
-        status_title = QLabel("服务状态")
+        section_row = QHBoxLayout()
+        section_row.setSpacing(8)
+        status_title = QLabel("服务")
         status_title.setObjectName("SectionTitle")
-        layout.addWidget(status_title)
-        layout.addSpacing(10)
+        section_row.addWidget(status_title)
+        section_row.addStretch(1)
+        status_hint = QLabel("配置预览 · 修改需保存")
+        status_hint.setObjectName("Hint")
+        section_row.addWidget(status_hint)
+        layout.addLayout(section_row)
+        layout.addSpacing(16)
 
         self.ocr_enabled_button = ToggleSwitch()
         self.ocr_enabled_button.setChecked(True)
@@ -420,8 +480,7 @@ class MainWindow(QMainWindow):
             self.ocr_profile_summary_label,
             self.ocr_model_summary_label,
         ) = self._build_status_card(
-            "OCR 服务",
-            self.ocr_enabled_button,
+            "OCR 识别", self.ocr_enabled_button, "results", "ocr"
         )
 
         self.translation_enabled_button = ToggleSwitch()
@@ -432,8 +491,7 @@ class MainWindow(QMainWindow):
             self.translation_profile_summary_label,
             self.translation_model_summary_label,
         ) = self._build_status_card(
-            "翻译服务",
-            self.translation_enabled_button,
+            "翻译", self.translation_enabled_button, "translation", "translation"
         )
 
         self.display_toggle_button = ToggleSwitch()
@@ -444,18 +502,50 @@ class MainWindow(QMainWindow):
             self.display_profile_summary_label,
             self.display_model_summary_label,
         ) = self._build_status_card(
-            "悬浮字幕",
-            self.display_toggle_button,
+            "悬浮字幕", self.display_toggle_button, "display"
         )
-        self.display_profile_summary_label.setText("原有展示窗口")
-        self.display_model_summary_label.setText("外观与交互保持不变")
+        self.display_profile_summary_label.setText("桌面置顶显示")
+        self.display_model_summary_label.setText("可拖动、缩放与锁定")
 
         status_row = QHBoxLayout()
-        status_row.setSpacing(10)
+        status_row.setSpacing(16)
         status_row.addWidget(ocr_card, 1)
         status_row.addWidget(translation_card, 1)
         status_row.addWidget(display_card, 1)
         layout.addLayout(status_row)
+        layout.addSpacing(24)
+
+        recent_header = QHBoxLayout()
+        recent_header.setSpacing(8)
+        recent_title = QLabel("最近结果")
+        recent_title.setObjectName("SectionTitle")
+        recent_header.addWidget(recent_title)
+        recent_header.addStretch(1)
+        self.view_results_button = QPushButton("查看结果")
+        self.view_results_button.setProperty("variant", "link")
+        self.view_results_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.view_results_button.clicked.connect(lambda: self.show_page("results"))
+        recent_header.addWidget(self.view_results_button)
+        layout.addLayout(recent_header)
+        layout.addSpacing(16)
+
+        recent_card = QFrame()
+        recent_card.setObjectName("RecentResultCard")
+        recent_layout = QHBoxLayout(recent_card)
+        recent_layout.setContentsMargins(24, 16, 24, 16)
+        recent_layout.setSpacing(16)
+        recent_layout.addWidget(icon_label("results", size=24))
+        recent_copy = QVBoxLayout()
+        recent_copy.setSpacing(8)
+        self.recent_result_label = ElidedLabel("尚无识别结果")
+        self.recent_result_label.setObjectName("ResultSummary")
+        self.recent_result_detail = QLabel("框选屏幕区域后，可在这里查看最近的原文。")
+        self.recent_result_detail.setObjectName("CardDetail")
+        self.recent_result_detail.setWordWrap(True)
+        recent_copy.addWidget(self.recent_result_label)
+        recent_copy.addWidget(self.recent_result_detail)
+        recent_layout.addLayout(recent_copy, 1)
+        layout.addWidget(recent_card)
         layout.addStretch(1)
         return page
 
@@ -463,15 +553,18 @@ class MainWindow(QMainWindow):
         self,
         title_text: str,
         toggle: ToggleSwitch,
+        icon_key: str,
+        role: str | None = None,
     ) -> tuple[QFrame, Pill, QLabel, QLabel]:
         card = QFrame()
         card.setObjectName("StatusCard")
-        card.setMinimumWidth(170)
-        card.setMinimumHeight(132)
+        card.setMinimumWidth(0)
+        card.setMinimumHeight(184)
+        card.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
 
         card_layout = QVBoxLayout(card)
-        card_layout.setContentsMargins(15, 14, 15, 14)
-        card_layout.setSpacing(5)
+        card_layout.setContentsMargins(24, 24, 24, 24)
+        card_layout.setSpacing(8)
 
         top_row = QHBoxLayout()
         top_row.setSpacing(8)
@@ -479,22 +572,37 @@ class MainWindow(QMainWindow):
         title.setObjectName("CardTitle")
         top_row.addWidget(title)
         top_row.addStretch(1)
-        top_row.addWidget(toggle, 0, Qt.AlignmentFlag.AlignTop)
+        top_row.addWidget(toggle, 0, Qt.AlignmentFlag.AlignVCenter)
         card_layout.addLayout(top_row)
 
-        status = Pill("开启", "ok")
+        status = Pill("未配置")
         card_layout.addWidget(status)
-        card_layout.addSpacing(4)
+        card_layout.addSpacing(8)
 
-        profile = QLabel("默认配置")
+        profile = ElidedLabel("默认配置")
         profile.setObjectName("CardDetail")
-        profile.setWordWrap(True)
-        model = QLabel("未选择模型")
-        model.setObjectName("Muted")
-        model.setWordWrap(True)
-        card_layout.addWidget(profile)
+        model = ElidedLabel("未选择模型")
+        model.setObjectName("ModelName")
         card_layout.addWidget(model)
+        card_layout.addWidget(profile)
         card_layout.addStretch(1)
+
+        bottom = QHBoxLayout()
+        bottom.setSpacing(8)
+        bottom.addWidget(icon_label(icon_key, size=16))
+        bottom.addStretch(1)
+        if role is not None:
+            configure = QPushButton("编辑配置")
+            configure.setProperty("variant", "link")
+            configure.setCursor(Qt.CursorShape.PointingHandCursor)
+            configure.clicked.connect(lambda: self._open_config_drawer_for_role(role))
+            self._profile_config_buttons[role] = configure
+            bottom.addWidget(configure)
+        else:
+            hint = QLabel("悬停调整样式")
+            hint.setObjectName("Hint")
+            bottom.addWidget(hint)
+        card_layout.addLayout(bottom)
         return card, status, profile, model
 
     def _build_results_page(self) -> QWidget:
@@ -504,57 +612,72 @@ class MainWindow(QMainWindow):
         self.copy_ocr_button.setProperty("variant", "ghost")
         self.copy_ocr_button.setCursor(Qt.CursorShape.PointingHandCursor)
         self.copy_ocr_button.setMinimumWidth(88)
-        self.copy_ocr_button.setToolTip("把当前 OCR 原文复制到剪贴板")
+        self.copy_ocr_button.setToolTip("复制当前 OCR 原文")
+        set_button_icon(self.copy_ocr_button, "copy")
         layout.addWidget(
             self._page_header(
-                "RESULTS",
                 "识别结果",
-                "查看最近一次截图与 OCR 原文。",
+                "最近一次截图与提取的原文。",
                 [self.copy_ocr_button],
             )
         )
-        layout.addSpacing(24)
+        layout.addSpacing(32)
 
         result_row = QHBoxLayout()
-        result_row.setSpacing(12)
+        result_row.setSpacing(16)
 
         preview_card = QFrame()
         preview_card.setObjectName("PreviewCard")
         preview_layout = QVBoxLayout(preview_card)
-        preview_layout.setContentsMargins(16, 15, 16, 16)
-        preview_layout.setSpacing(10)
-        preview_title = QLabel("截图预览")
+        preview_layout.setContentsMargins(24, 24, 24, 24)
+        preview_layout.setSpacing(16)
+        preview_header = QHBoxLayout()
+        preview_header.setSpacing(8)
+        preview_title = QLabel("截图")
         preview_title.setObjectName("CardTitle")
-        self.preview_label = QLabel("尚无截图预览")
+        self.preview_size_label = QLabel("尚未截图")
+        self.preview_size_label.setObjectName("Hint")
+        preview_header.addWidget(preview_title)
+        preview_header.addStretch(1)
+        preview_header.addWidget(self.preview_size_label)
+        self.preview_label = QLabel("框选区域后显示截图")
         self.preview_label.setObjectName("PreviewCanvas")
         self.preview_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.preview_label.setMinimumSize(250, 270)
+        self.preview_label.setMinimumSize(0, 280)
         self.preview_label.setSizePolicy(
-            QSizePolicy.Policy.Expanding,
-            QSizePolicy.Policy.Expanding,
+            QSizePolicy.Policy.Ignored,
+            QSizePolicy.Policy.Ignored,
         )
-        preview_layout.addWidget(preview_title)
+        self.preview_label.installEventFilter(self)
+        preview_layout.addLayout(preview_header)
         preview_layout.addWidget(self.preview_label, 1)
 
         result_card = QFrame()
         result_card.setObjectName("ResultCard")
         text_layout = QVBoxLayout(result_card)
-        text_layout.setContentsMargins(16, 15, 16, 16)
-        text_layout.setSpacing(10)
+        text_layout.setContentsMargins(24, 24, 24, 24)
+        text_layout.setSpacing(16)
+        result_header = QHBoxLayout()
+        result_header.setSpacing(8)
         result_title = QLabel("OCR 原文")
         result_title.setObjectName("CardTitle")
+        self.result_count_label = QLabel("0 字符")
+        self.result_count_label.setObjectName("Hint")
+        result_header.addWidget(result_title)
+        result_header.addStretch(1)
+        result_header.addWidget(self.result_count_label)
         self.ocr_result_output = QTextBrowser()
         self.ocr_result_output.setObjectName("ResultOutput")
         self.ocr_result_output.setReadOnly(True)
-        self.ocr_result_output.setPlaceholderText(
-            "完成截图后，OCR 识别结果会显示在这里。"
-        )
-        self.ocr_result_output.setMinimumSize(250, 270)
+        self.ocr_result_output.setPlaceholderText("识别完成后，原文显示在这里。")
+        self.ocr_result_output.setMinimumSize(0, 280)
         # 文档自带 4px 内边距，会叠在 QSS 的 padding 上，让文字对不齐卡片。
         self.ocr_result_output.document().setDocumentMargin(0)
         apply_line_height(self.ocr_result_output, self.RESULT_LINE_HEIGHT_PERCENT)
-        text_layout.addWidget(result_title)
+        text_layout.addLayout(result_header)
         text_layout.addWidget(self.ocr_result_output, 1)
+        preview_card.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Expanding)
+        result_card.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Expanding)
 
         result_row.addWidget(preview_card, 1)
         result_row.addWidget(result_card, 1)
@@ -572,6 +695,7 @@ class MainWindow(QMainWindow):
         self.toggle_api_key_button = pages.toggle_api_key_button
         self.base_url_input = pages.base_url_input
         self.model_name_combo = pages.model_name_combo
+        self.reasoning_effort_combo = pages.reasoning_effort_combo
         self.fetch_models_button = pages.fetch_models_button
         self.cancel_fetch_models_button = pages.cancel_fetch_models_button
         self.target_language_input = pages.target_language_input
@@ -615,8 +739,7 @@ class MainWindow(QMainWindow):
         self.display_toggle_button.toggled.connect(self._update_display_status_text)
 
     def _setup_toast(self) -> None:
-        # 新 UI：提示条挂在内容卡片上（.toast-host 位于 .content 内），
-        # 而不是整个窗口，因此不会再被侧边栏宽度拉偏。
+        # Center feedback on the content viewport, independently of rail width.
         self._toast_label = QLabel(self.content_card)
         self._toast_label.setObjectName("Toast")
         self._toast_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -678,6 +801,7 @@ class MainWindow(QMainWindow):
             # stop() 不会发出 finished，这里手动收尾，
             # 否则被打断的那一页会永远停在半透明状态。
             self._page_animation.stop()
+            self._page_animation.deleteLater()
             self._page_animation = None
         self._clear_all_page_effects()
 
@@ -697,11 +821,18 @@ class MainWindow(QMainWindow):
         animation.setStartValue(0.0)
         animation.setEndValue(1.0)
         animation.setEasingCurve(QEasingCurve.Type.OutCubic)
-        animation.finished.connect(
-            lambda page_index=index: self._clear_page_effect(page_index)
-        )
+        # A bound QObject slot is disconnected when the window is destroyed;
+        # avoid a free lambda retaining a closed window until the next tick.
+        animation.finished.connect(self._on_page_animation_finished)
         self._page_animation = animation
         animation.start()
+
+    def _on_page_animation_finished(self) -> None:
+        animation = self._page_animation
+        self._page_animation = None
+        self._clear_all_page_effects()
+        if animation is not None:
+            animation.deleteLater()
 
     def _clear_page_effect(self, index: int) -> None:
         """摘掉指定页的透明度特效，让它回到原生渲染路径。"""
@@ -718,6 +849,7 @@ class MainWindow(QMainWindow):
 
     def set_models_fetching(self, is_fetching: bool) -> None:
         """同步模型拉取状态，并锁定所有会改变结果绑定目标的入口。"""
+        self._is_models_fetching = bool(is_fetching)
         self.fetch_models_button.setEnabled(not is_fetching)
         self.fetch_models_button.setText("正在拉取…" if is_fetching else "拉取模型")
         self.cancel_fetch_models_button.setVisible(is_fetching)
@@ -732,6 +864,9 @@ class MainWindow(QMainWindow):
         self.add_api_profile_button.setEnabled(not is_fetching)
         self.update_api_profile_button.setEnabled(not is_fetching)
         self.delete_api_profile_button.setEnabled(not is_fetching)
+        for button in self._profile_config_buttons.values():
+            button.setEnabled(not is_fetching)
+            button.setToolTip(lock_tooltip)
 
     def set_models_fetch_cancelling(self) -> None:
         """取消已发出，保留禁用状态直到后台线程退出。"""
@@ -749,6 +884,8 @@ class MainWindow(QMainWindow):
             self._is_config_drawer_open = False
 
     def _open_config_drawer_for_role(self, role: str) -> None:
+        if self._is_models_fetching:
+            return
         self.switch_config_role(role)
         self.set_config_drawer_visible(True)
 
@@ -758,8 +895,10 @@ class MainWindow(QMainWindow):
         self.ocr_enabled_button.setToolTip(
             "OCR 服务已开启" if enabled else "OCR 服务已关闭"
         )
-        self.ocr_status_pill.setText("开启" if enabled else "关闭")
-        self.ocr_status_pill.setTone("ok" if enabled else "default")
+        profile = self._get_selected_api_profile_from_role("ocr")
+        ready = bool(profile.base_url.strip() and profile.model_name.strip())
+        self.ocr_status_pill.setText("已停用" if not enabled else "已启用" if ready else "未配置")
+        self.ocr_status_pill.setTone("ok" if enabled and ready else "default")
 
     def _update_translation_enabled_button_text(self, *_args) -> None:
         enabled = self.translation_enabled_button.isChecked()
@@ -769,8 +908,10 @@ class MainWindow(QMainWindow):
         self.translation_enabled_button.setToolTip(
             "翻译服务已开启" if enabled else "翻译服务已关闭"
         )
-        self.translation_status_pill.setText("开启" if enabled else "关闭")
-        self.translation_status_pill.setTone("ok" if enabled else "default")
+        profile = self._get_selected_api_profile_from_role("translation")
+        ready = bool(profile.base_url.strip() and profile.model_name.strip())
+        self.translation_status_pill.setText("已停用" if not enabled else "已启用" if ready else "未配置")
+        self.translation_status_pill.setTone("ok" if enabled and ready else "default")
 
     def _update_display_status_text(self, *_args) -> None:
         visible = self.display_toggle_button.isChecked()
@@ -790,6 +931,7 @@ class MainWindow(QMainWindow):
             api_key=api_config.api_key,
             base_url=api_config.base_url,
             model_name=api_config.model_name,
+            reasoning_effort=api_config.reasoning_effort,
         )
 
     def get_api_profiles_snapshot(
@@ -871,6 +1013,9 @@ class MainWindow(QMainWindow):
         self.api_key_input.setText(api_config.api_key)
         self.base_url_input.setText(api_config.base_url)
         self.model_name_combo.setCurrentText(api_config.model_name)
+        effort = normalize_reasoning_effort(api_config.reasoning_effort)
+        index = self.reasoning_effort_combo.findData(effort)
+        self.reasoning_effort_combo.setCurrentIndex(max(0, index))
 
     def _sync_active_role_state(self) -> None:
         profile = self._get_selected_api_profile_from_role(self._active_config_role)
@@ -882,6 +1027,9 @@ class MainWindow(QMainWindow):
         profile.api_key = self.api_key_input.text().strip()
         profile.base_url = self.base_url_input.text().strip()
         profile.model_name = self.model_name_combo.currentText().strip()
+        profile.reasoning_effort = normalize_reasoning_effort(
+            self.reasoning_effort_combo.currentData()
+        )
 
         if self._active_config_role == "ocr":
             self._ocr_prompt_template = (
@@ -1009,7 +1157,13 @@ class MainWindow(QMainWindow):
             if is_password_mode
             else QLineEdit.EchoMode.Password
         )
-        self.toggle_api_key_button.setText("隐藏" if is_password_mode else "显示")
+        self.toggle_api_key_button.setToolTip("隐藏密钥" if is_password_mode else "显示密钥")
+        self.toggle_api_key_button.setAccessibleName("隐藏密钥" if is_password_mode else "显示密钥")
+        set_button_icon(
+            self.toggle_api_key_button,
+            "eye-off" if is_password_mode else "eye",
+            size=18,
+        )
 
     def set_display_visible(self, is_visible: bool) -> None:
         self.display_toggle_button.blockSignals(True)
@@ -1056,8 +1210,7 @@ class MainWindow(QMainWindow):
             if widget is not None:
                 widget.deleteLater()
 
-        # 概览卡片文案是「按下截图快捷键开始识别 / 框选画面区域」，
-        # 这里展示的正是开始框选快捷键；刷新快捷键在「快捷键」页设置。
+        # Show the capture shortcut here; refresh is edited on the shortcut page.
         shortcut = (
             self.capture_shortcut_input.keySequence().toString().strip()
             or DEFAULT_CAPTURE_SHORTCUT
@@ -1073,6 +1226,19 @@ class MainWindow(QMainWindow):
                 self.shortcut_kbd_layout.addWidget(plus)
             self.shortcut_kbd_layout.addWidget(KbdBadge(key))
 
+    def _update_result_summary(self, text: str, *, streaming: bool = False) -> None:
+        count = self._ocr_stream_character_count if streaming else len(text)
+        self.result_count_label.setText(f"{count:,} 字符")
+        if streaming:
+            self.recent_result_label.setText("正在识别…")
+            self.recent_result_detail.setText(f"已接收 {count:,} 字符，完成后可查看原文。")
+        elif text:
+            self.recent_result_label.setText(" ".join(text.split()))
+            self.recent_result_detail.setText(f"{count:,} 字符 · 在识别结果页查看完整原文")
+        else:
+            self.recent_result_label.setText("尚无识别结果")
+            self.recent_result_detail.setText("框选屏幕区域后，可在这里查看最近的原文。")
+
     def update_ocr_result(self, text: str) -> None:
         # 完整渲染入口：占位提示、错误提示与最终结果都走这里。
         # 流式增量不再走此方法（见 append_ocr_stream_text），因此一次
@@ -1080,6 +1246,8 @@ class MainWindow(QMainWindow):
         self._is_ocr_streaming = False
         self._ocr_stream_parts = []
         self._ocr_result_text = text.strip()
+        self._ocr_stream_character_count = len(self._ocr_result_text)
+        self._update_result_summary(self._ocr_result_text)
         self.ocr_result_output.setMarkdown(
             render_markdown_preserving_line_breaks(self._ocr_result_text)
         )
@@ -1091,6 +1259,8 @@ class MainWindow(QMainWindow):
         self._is_ocr_streaming = True
         self._ocr_stream_parts = []
         self._ocr_result_text = ""
+        self._ocr_stream_character_count = 0
+        self._update_result_summary("", streaming=True)
         self.ocr_result_output.clear()
         # 流式追加的文本会继承当前段落格式，因此只需在开头设一次行高。
         apply_line_height(self.ocr_result_output, self.RESULT_LINE_HEIGHT_PERCENT)
@@ -1111,6 +1281,8 @@ class MainWindow(QMainWindow):
             self.begin_ocr_stream()
 
         self._ocr_stream_parts.append(delta)
+        self._ocr_stream_character_count += len(delta)
+        self._update_result_summary("", streaming=True)
 
         scroll_bar = self.ocr_result_output.verticalScrollBar()
         should_follow_tail = scroll_bar.value() >= scroll_bar.maximum() - 4
@@ -1126,6 +1298,8 @@ class MainWindow(QMainWindow):
         self._is_ocr_streaming = False
         self._ocr_stream_parts = []
         self._ocr_result_text = ""
+        self._ocr_stream_character_count = 0
+        self._update_result_summary("")
         self.ocr_result_output.clear()
 
     def get_ocr_result_text(self) -> str:
@@ -1203,20 +1377,21 @@ class MainWindow(QMainWindow):
     def update_preview(self, pixmap: QPixmap) -> None:
         if pixmap.isNull():
             self._preview_source_pixmap = QPixmap()
-            self.preview_label.setText("尚无截图预览")
+            self.preview_label.setText("框选区域后显示截图")
             self.preview_label.setPixmap(QPixmap())
+            self.preview_size_label.setText("尚未截图")
             return
 
         self._preview_source_pixmap = QPixmap(pixmap)
+        self.preview_size_label.setText(f"{pixmap.width():,} × {pixmap.height():,} px")
         self._render_preview()
 
     def _render_preview(self) -> None:
         if self._preview_source_pixmap.isNull():
             return
 
-        # 高 DPI 屏上先按逻辑像素缩小会白丢一半分辨率，预览图看起来发虚；
-        # 改成按真实设备像素缩放，再把 devicePixelRatio 交回给 Qt。
-        # 同时给虚线边框留出 1px，避免图片盖住卡片描边。
+        # Render at device resolution so native high-DPI previews stay sharp.
+        # A 1px inset prevents image edges touching the preview surface bounds.
         ratio = max(1.0, self.preview_label.devicePixelRatioF())
         label_size = self.preview_label.size()
         target_size = QSize(
@@ -1240,8 +1415,8 @@ class MainWindow(QMainWindow):
         # 提示条以内容卡片为参系居中（坐标相对 content_card）。
         card = self.content_card
         font_metrics = QFontMetrics(self._toast_label.font())
-        horizontal_padding = 38
-        max_width = max(220, card.width() - 44)
+        horizontal_padding = 32
+        max_width = max(224, card.width() - 48)
         preferred_width = font_metrics.horizontalAdvance(text) + horizontal_padding
         use_single_line = preferred_width <= max_width
         self._toast_label.setWordWrap(not use_single_line)
@@ -1250,9 +1425,9 @@ class MainWindow(QMainWindow):
         )
         self._toast_label.adjustSize()
 
-        x = max(12, (card.width() - self._toast_label.width()) // 2)
+        x = max(16, (card.width() - self._toast_label.width()) // 2)
         y = max(
-            12,
+            16,
             card.height() - self._toast_label.height() - TOAST_BOTTOM_OFFSET,
         )
         self._toast_label.move(x, y)
@@ -1293,11 +1468,14 @@ class MainWindow(QMainWindow):
             elif watched is getattr(self, "content_card", None):
                 if hasattr(self, "_toast_label") and self._toast_label.isVisible():
                     self._update_toast_position()
+            elif watched is getattr(self, "preview_label", None):
+                # Layouts settle after the main window's resize event. Scale
+                # using the preview's actual bounds, including when its page
+                # was hidden during the capture or the rail is collapsed.
+                self._render_preview()
         return super().eventFilter(watched, event)
 
     def resizeEvent(self, event) -> None:
-        if hasattr(self, "preview_label") and not self._preview_source_pixmap.isNull():
-            self._render_preview()
         if hasattr(self, "_toast_label") and self._toast_label.isVisible():
             self._update_toast_position()
         self._update_sidebar_toggle_position()

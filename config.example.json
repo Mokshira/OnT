@@ -5,7 +5,8 @@
       "profile_name": "默认配置",
       "api_key": "",
       "base_url": "https://api.openai.com/v1",
-      "model_name": "gpt-5.4"
+      "model_name": "gpt-5.4",
+      "reasoning_effort": ""
     }
   ],
   "selected_ocr_api_config_id": "ocr-default",
@@ -15,7 +16,8 @@
       "profile_name": "默认配置",
       "api_key": "",
       "base_url": "https://api.openai.com/v1",
-      "model_name": "gpt-5.4"
+      "model_name": "gpt-5.4",
+      "reasoning_effort": ""
     }
   ],
   "selected_translation_api_config_id": "translation-default",

@@ -120,6 +120,7 @@ def _saved_config() -> AppConfig:
         api_key="sk-saved-ocr",
         base_url="https://saved.example/v1",
         model_name="ocr-model",
+        reasoning_effort="low",
     )
     translation = ApiConfig(
         profile_id="translation-saved",
@@ -127,6 +128,7 @@ def _saved_config() -> AppConfig:
         api_key="sk-saved-translation",
         base_url="https://saved.example/v1",
         model_name="translation-model",
+        reasoning_effort="high",
     )
     config = AppConfig(
         ocr_api_configs=[ocr],
@@ -279,8 +281,12 @@ class PersistenceBehaviorTests(unittest.TestCase):
             persisted.ocr_api_configs[0].base_url,
             "https://saved.example/v1",
         )
+        self.assertEqual(runtime.ocr_api_configs[0].reasoning_effort, "low")
+        self.assertEqual(runtime.translation_api_configs[0].reasoning_effort, "high")
         runtime.ocr_api_configs[0].api_key = "mutated"
+        runtime.ocr_api_configs[0].reasoning_effort = "xhigh"
         self.assertEqual(persisted.ocr_api_configs[0].api_key, "sk-saved-ocr")
+        self.assertEqual(persisted.ocr_api_configs[0].reasoning_effort, "low")
 
     def test_scoped_write_preserves_unowned_fields(self) -> None:
         persisted = _saved_config()
@@ -309,6 +315,7 @@ class PersistenceBehaviorTests(unittest.TestCase):
             api_key="sk-new",
             base_url="https://new.example/v1",
             model_name="new-model",
+            reasoning_effort="xhigh",
         )
         controller.main_window = type(
             "ProfileWindow",
@@ -327,6 +334,8 @@ class PersistenceBehaviorTests(unittest.TestCase):
 
         self.assertEqual(result.selected_ocr_api_config_id, "ocr-new")
         self.assertEqual(result.ocr_api_configs[0].api_key, "sk-new")
+        self.assertEqual(result.ocr_api_configs[0].reasoning_effort, "xhigh")
+        self.assertEqual(result.translation_api_configs[0].reasoning_effort, "high")
         self.assertEqual(
             result.ocr_api_configs[0].base_url,
             "https://new.example/v1/chat/completions",
@@ -368,13 +377,19 @@ class PersistenceBehaviorTests(unittest.TestCase):
         ocr, ocr_id, translation, translation_id = (
             harness.get_api_profiles_snapshot()
         )
+        self.assertEqual(ocr[0].reasoning_effort, "low")
+        self.assertEqual(translation[0].reasoning_effort, "high")
         ocr[0].api_key = "mutated"
+        ocr[0].reasoning_effort = "xhigh"
         translation[0].model_name = "mutated"
+        translation[0].reasoning_effort = "none"
 
         self.assertEqual(ocr_id, original_ocr.profile_id)
         self.assertEqual(translation_id, original_translation.profile_id)
         self.assertEqual(original_ocr.api_key, "sk-saved-ocr")
         self.assertEqual(original_translation.model_name, "translation-model")
+        self.assertEqual(original_ocr.reasoning_effort, "low")
+        self.assertEqual(original_translation.reasoning_effort, "high")
 
     def test_scoped_write_updates_real_config_file(self) -> None:
         persisted = _saved_config()

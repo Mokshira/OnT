@@ -41,10 +41,14 @@ from .theme import (
     COMBO_HEIGHT,
     INK_2,
     INK_3,
+    INK_4,
     NAV_ITEM_HEIGHT,
     RADIUS_CONTROL,
     SIDEBAR_TOGGLE_HEIGHT,
     SIDEBAR_TOGGLE_WIDTH,
+    SURFACE_3,
+    TOGGLE_OFF,
+    make_font,
 )
 
 
@@ -57,7 +61,7 @@ def refresh_widget_style(widget: QWidget) -> None:
 def apply_line_height(text_widget, percent: int = 170) -> None:
     """给文本控件的全文设置行高。
 
-    设计稿里正文行高是 1.6~1.7，但 Qt Style Sheet 并不支持 line-height，
+    正文使用 1.6~1.7 行高，但 Qt Style Sheet 并不支持 line-height，
     只能通过 QTextBlockFormat 在文档层面设置。注意：setMarkdown /
     setPlainText 会重建文档，因此每次整体赋值后都需要重新调用。
     """
@@ -82,8 +86,8 @@ class ShortcutCaptureEdit(QKeySequenceEdit):
     def __init__(self, status_label: QLabel, parent=None) -> None:
         super().__init__(parent)
         self._status_label = status_label
-        self._idle_text = "点击输入框后，按下要绑定的组合键"
-        self._recording_text = "正在录制快捷键，请直接按下组合键…"
+        self._idle_text = "点击后按下组合键"
+        self._recording_text = "按下新的组合键…"
         self._status_label.setText(self._idle_text)
 
     def focusInEvent(self, event) -> None:
@@ -96,7 +100,7 @@ class ShortcutCaptureEdit(QKeySequenceEdit):
 
 
 class PromptTextEdit(QPlainTextEdit):
-    """提示词编辑框：整体赋值后自动恢复设计稿的 1.6 行高。"""
+    """提示词编辑框：整体赋值后自动恢复 1.6 行高。"""
 
     LINE_HEIGHT_PERCENT = 160
 
@@ -110,7 +114,7 @@ class PromptTextEdit(QPlainTextEdit):
 
 
 class StyledComboBox(QComboBox):
-    """下拉框：自绘 9x6 的 chevron，与设计稿 .combo .chevron 对齐。"""
+    """Stable-width editable combo with a shared 1.5px linear chevron."""
 
     CHEVRON_WIDTH = 9.0
     CHEVRON_HEIGHT = 6.0
@@ -119,6 +123,8 @@ class StyledComboBox(QComboBox):
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
         self.setMinimumHeight(COMBO_HEIGHT)
+        self.setMinimumContentsLength(12)
+        self.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
 
     def paintEvent(self, event) -> None:
@@ -154,10 +160,9 @@ class ToggleSwitch(QAbstractButton):
         self.setCheckable(True)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
-        self.setFixedSize(32, 18)
+        self.setFixedSize(40, 24)
         self._offset = 0.0
-        # 设计稿里开关没有焦点环；鼠标点击后也保留焦点环会很脏，
-        # 因此只在键盘（Tab）获焦时才画。
+        # Keyboard focus remains visible without leaving a ring after a click.
         self._focus_visible = False
         self._animation = QPropertyAnimation(self, b"offset", self)
         self._animation.setDuration(160)
@@ -165,12 +170,11 @@ class ToggleSwitch(QAbstractButton):
         self.toggled.connect(self._animate_to_state)
 
     def sizeHint(self) -> QSize:
-        return QSize(32, 18)
+        return QSize(40, 24)
 
     def setChecked(self, checked: bool) -> None:
-        changed = bool(checked) != self.isChecked()
         super().setChecked(bool(checked))
-        if changed and self.signalsBlocked():
+        if self.signalsBlocked():
             self._animation.stop()
             self.offset = 1.0 if checked else 0.0
 
@@ -199,6 +203,9 @@ class ToggleSwitch(QAbstractButton):
 
     def _animate_to_state(self, checked: bool) -> None:
         self._animation.stop()
+        if not self.isVisible():
+            self.offset = 1.0 if checked else 0.0
+            return
         self._animation.setStartValue(self._offset)
         self._animation.setEndValue(1.0 if checked else 0.0)
         self._animation.start()
@@ -208,52 +215,53 @@ class ToggleSwitch(QAbstractButton):
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
 
         if not self.isEnabled():
-            track_color = QColor(212, 212, 216, 150)
+            track_color = QColor(SURFACE_3)
         elif self.isChecked():
             track_color = QColor(BLUE)
         else:
-            track_color = QColor(0, 0, 0, 46)
+            track_color = QColor(TOGGLE_OFF)
 
-        track_rect = QRectF(0.5, 0.5, self.width() - 1.0, self.height() - 1.0)
+        track_rect = QRectF(2.0, 2.0, self.width() - 4.0, self.height() - 4.0)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(track_color)
+        painter.drawRoundedRect(track_rect, 10.0, 10.0)
         if self._focus_visible:
             painter.setPen(QPen(QColor(BLUE), 1.0))
-        else:
-            painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(track_color)
-        painter.drawRoundedRect(track_rect, 8.5, 8.5)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.drawRoundedRect(QRectF(0.5, 0.5, 39.0, 23.0), 12.0, 12.0)
 
-        knob_size = 14.0
-        left = 2.0
-        right = self.width() - knob_size - 2.0
+        knob_size = 16.0
+        left = 4.0
+        right = self.width() - knob_size - 4.0
         knob_x = left + ((right - left) * self._offset)
         knob_color = QColor("#ffffff")
         if not self.isEnabled():
             knob_color.setAlpha(190)
         painter.setPen(Qt.PenStyle.NoPen)
         painter.setBrush(knob_color)
-        painter.drawEllipse(QRectF(knob_x, 2.0, knob_size, knob_size))
+        painter.drawEllipse(QRectF(knob_x, 4.0, knob_size, knob_size))
 
 
 class SegmentedControl(QWidget):
     selectionChanged = pyqtSignal(str)
 
-    #: 设计稿：.segmented{padding:2px} + .seg-btn{height:28px}
-    SEGMENT_HEIGHT = 28
+    SEGMENT_HEIGHT = 32
 
     def __init__(self, segments: list[tuple[str, str]], parent=None) -> None:
         super().__init__(parent)
         self.setObjectName("SegmentedControl")
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         self.setSizePolicy(
             QSizePolicy.Policy.Maximum,
             QSizePolicy.Policy.Fixed,
         )
-        self.setFixedHeight(self.SEGMENT_HEIGHT + 4)
+        self.setFixedHeight(self.SEGMENT_HEIGHT + 8)
         self._buttons: dict[str, QPushButton] = {}
         self._current_key = ""
 
         layout = QHBoxLayout(self)
-        layout.setContentsMargins(2, 2, 2, 2)
-        layout.setSpacing(2)
+        layout.setContentsMargins(4, 4, 4, 4)
+        layout.setSpacing(4)
 
         for key, text in segments:
             button = QPushButton(text)
@@ -261,8 +269,8 @@ class SegmentedControl(QWidget):
             button.setCheckable(True)
             button.setProperty("active", False)
             button.setCursor(Qt.CursorShape.PointingHandCursor)
-            # 分段控件的选中态已经是强视觉反馈，再叠一层焦点框只会变脏。
-            button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            button.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+            button.setAccessibleName(text)
             button.setFixedHeight(self.SEGMENT_HEIGHT)
             button.clicked.connect(
                 lambda _checked=False, selected_key=key: self.setCurrentKey(
@@ -300,8 +308,7 @@ class SegmentedControl(QWidget):
 
 
 class Pill(QLabel):
-    #: 设计稿：.pill{height:22px}
-    PILL_HEIGHT = 22
+    PILL_HEIGHT = 24
 
     def __init__(self, text: str = "", tone: str = "default", parent=None) -> None:
         super().__init__(text, parent)
@@ -320,12 +327,12 @@ class Pill(QLabel):
 
 
 class KbdBadge(QLabel):
-    #: 设计稿：.kbd{height:21px}
-    KBD_HEIGHT = 21
+    KBD_HEIGHT = 24
 
     def __init__(self, text: str, parent=None) -> None:
         super().__init__(text, parent)
         self.setObjectName("Kbd")
+        self.setFont(make_font(11, monospaced=True))
         self.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.setSizePolicy(
             QSizePolicy.Policy.Maximum,
@@ -335,15 +342,14 @@ class KbdBadge(QLabel):
 
 
 # --------------------------------------------------------------------------
-# 侧边栏（新 UI）：图标 + 可收起导航
+# Shared linear icon geometry and collapsible sidebar navigation
 # --------------------------------------------------------------------------
 
-NAV_ICON_SIZE = 17
-NAV_ICON_STROKE = 1.65
-NAV_COLLAPSED_ITEM_SIZE = 36
-#: 设计稿：.sidebar-item{padding:6px 10px} 且图标与文字间隔 10px
-NAV_ICON_LEFT = 10
-NAV_ICON_TEXT_GAP = 10
+NAV_ICON_SIZE = 20
+NAV_ICON_STROKE = 1.5
+NAV_COLLAPSED_ITEM_SIZE = 40
+NAV_ICON_LEFT = 12
+NAV_ICON_TEXT_GAP = 8
 NAV_TEXT_RIGHT_PADDING = 8
 #: 兼容保留（旧版用前导空格模拟图标间距，现在已改为自绘）
 NAV_LABEL_PREFIX = ""
@@ -352,7 +358,7 @@ _NAV_PIXMAP_CACHE: dict[tuple[str, str, int, int], QPixmap] = {}
 
 
 def _build_nav_icon_geometry(key: str) -> tuple[QPainterPath, list[QPointF]]:
-    """按 24x24 画布还原设计稿里的线性图标（描边路径 + 实心圆点）。"""
+    """One 24x24 linear icon family, drawn natively without web dependencies."""
     path = QPainterPath()
     dots: list[QPointF] = []
 
@@ -413,6 +419,129 @@ def _build_nav_icon_geometry(key: str) -> tuple[QPainterPath, list[QPointF]]:
         path.moveTo(12.0, 10.8)
         path.lineTo(12.0, 15.6)
         dots.append(QPointF(12.0, 8.0))
+    elif key in {"capture", "brand"}:
+        for x, y, dx, dy in ((3, 3, 1, 1), (21, 3, -1, 1), (3, 21, 1, -1), (21, 21, -1, -1)):
+            path.moveTo(x + 5 * dx, y)
+            path.lineTo(x, y)
+            path.lineTo(x, y + 5 * dy)
+        path.moveTo(8.0, 10.0)
+        path.lineTo(16.0, 10.0)
+        path.moveTo(8.0, 14.0)
+        path.lineTo(13.0, 14.0)
+    elif key == "translation":
+        path.moveTo(3.0, 5.0)
+        path.lineTo(14.0, 5.0)
+        path.moveTo(8.0, 3.0)
+        path.lineTo(8.0, 5.0)
+        path.moveTo(11.0, 5.0)
+        path.cubicTo(10.0, 11.0, 7.0, 14.0, 3.0, 16.0)
+        path.moveTo(5.0, 8.0)
+        path.cubicTo(6.0, 11.0, 8.0, 13.0, 11.0, 15.0)
+        path.moveTo(12.0, 21.0)
+        path.lineTo(17.0, 10.0)
+        path.lineTo(22.0, 21.0)
+        path.moveTo(14.0, 17.0)
+        path.lineTo(20.0, 17.0)
+    elif key == "display":
+        path.addRoundedRect(QRectF(3.0, 4.0, 18.0, 12.0), 2.0, 2.0)
+        path.moveTo(12.0, 16.0)
+        path.lineTo(12.0, 21.0)
+        path.moveTo(8.0, 21.0)
+        path.lineTo(16.0, 21.0)
+        path.moveTo(7.0, 10.0)
+        path.lineTo(17.0, 10.0)
+    elif key == "clipboard":
+        path.addRoundedRect(QRectF(5.0, 5.0, 14.0, 16.0), 2.0, 2.0)
+        path.addRoundedRect(QRectF(9.0, 3.0, 6.0, 4.0), 1.0, 1.0)
+        path.moveTo(9.0, 12.0)
+        path.lineTo(15.0, 12.0)
+        path.moveTo(9.0, 16.0)
+        path.lineTo(13.0, 16.0)
+    elif key == "copy":
+        path.addRoundedRect(QRectF(8.0, 8.0, 13.0, 13.0), 2.0, 2.0)
+        path.moveTo(16.0, 5.0)
+        path.lineTo(16.0, 3.0)
+        path.lineTo(3.0, 3.0)
+        path.lineTo(3.0, 16.0)
+        path.lineTo(5.0, 16.0)
+    elif key == "arrow-right":
+        path.moveTo(4.0, 12.0)
+        path.lineTo(20.0, 12.0)
+        path.moveTo(14.0, 6.0)
+        path.lineTo(20.0, 12.0)
+        path.lineTo(14.0, 18.0)
+    elif key == "plus":
+        path.moveTo(12.0, 5.0)
+        path.lineTo(12.0, 19.0)
+        path.moveTo(5.0, 12.0)
+        path.lineTo(19.0, 12.0)
+    elif key == "refresh":
+        path.moveTo(20.0, 8.0)
+        path.cubicTo(17.0, 1.0, 6.0, 2.0, 4.0, 9.0)
+        path.moveTo(20.0, 3.0)
+        path.lineTo(20.0, 8.0)
+        path.lineTo(15.0, 8.0)
+        path.moveTo(4.0, 16.0)
+        path.cubicTo(7.0, 23.0, 18.0, 22.0, 20.0, 15.0)
+        path.moveTo(4.0, 21.0)
+        path.lineTo(4.0, 16.0)
+        path.lineTo(9.0, 16.0)
+    elif key == "trash":
+        path.moveTo(3.0, 6.0)
+        path.lineTo(21.0, 6.0)
+        path.moveTo(9.0, 6.0)
+        path.lineTo(9.0, 3.0)
+        path.lineTo(15.0, 3.0)
+        path.lineTo(15.0, 6.0)
+        path.moveTo(5.0, 6.0)
+        path.lineTo(6.0, 21.0)
+        path.lineTo(18.0, 21.0)
+        path.lineTo(19.0, 6.0)
+        path.moveTo(10.0, 10.0)
+        path.lineTo(10.0, 17.0)
+        path.moveTo(14.0, 10.0)
+        path.lineTo(14.0, 17.0)
+    elif key in {"lock", "unlock"}:
+        path.addRoundedRect(QRectF(5.0, 11.0, 14.0, 10.0), 2.0, 2.0)
+        if key == "lock":
+            path.moveTo(8.0, 11.0)
+            path.lineTo(8.0, 7.0)
+            path.cubicTo(8.0, 1.5, 16.0, 1.5, 16.0, 7.0)
+            path.lineTo(16.0, 11.0)
+        else:
+            path.moveTo(8.0, 11.0)
+            path.lineTo(8.0, 7.0)
+            path.cubicTo(8.0, 1.5, 16.0, 1.5, 16.0, 7.0)
+        path.moveTo(12.0, 15.0)
+        path.lineTo(12.0, 17.0)
+    elif key == "type":
+        path.moveTo(4.0, 7.0)
+        path.lineTo(4.0, 4.0)
+        path.lineTo(20.0, 4.0)
+        path.lineTo(20.0, 7.0)
+        path.moveTo(12.0, 4.0)
+        path.lineTo(12.0, 21.0)
+        path.moveTo(8.0, 21.0)
+        path.lineTo(16.0, 21.0)
+    elif key == "palette":
+        path.moveTo(12.0, 3.0)
+        path.cubicTo(3.0, 3.0, 1.0, 14.0, 6.0, 18.0)
+        path.cubicTo(9.0, 21.0, 15.0, 22.0, 15.0, 18.0)
+        path.cubicTo(15.0, 16.0, 12.0, 16.0, 14.0, 14.0)
+        path.cubicTo(16.0, 12.0, 22.0, 16.0, 21.0, 10.0)
+        path.cubicTo(20.0, 5.0, 16.0, 3.0, 12.0, 3.0)
+        dots.extend([
+            QPointF(7.0, 10.0), QPointF(10.0, 7.0),
+            QPointF(15.0, 7.0), QPointF(17.5, 10.5),
+        ])
+    elif key in {"eye", "eye-off"}:
+        path.moveTo(2.0, 12.0)
+        path.cubicTo(7.0, 3.0, 17.0, 3.0, 22.0, 12.0)
+        path.cubicTo(17.0, 21.0, 7.0, 21.0, 2.0, 12.0)
+        path.addEllipse(QPointF(12.0, 12.0), 3.0, 3.0)
+        if key == "eye-off":
+            path.moveTo(3.0, 3.0)
+            path.lineTo(21.0, 21.0)
     else:
         path.addRoundedRect(QRectF(4.0, 4.0, 16.0, 16.0), 3.0, 3.0)
 
@@ -467,8 +596,70 @@ def build_nav_pixmap(
 
 
 def build_nav_icon(key: str, color: str, size: int = NAV_ICON_SIZE) -> QIcon:
-    """把导航图标包成 QIcon（保留给外部调用方使用）。"""
+    """Wrap the shared linear geometry in a high-resolution icon."""
     return QIcon(build_nav_pixmap(key, color, size, 2.0))
+
+
+def set_button_icon(button: QPushButton, key: str, color: str = INK_3, size: int = 16) -> None:
+    icon = QIcon(build_nav_pixmap(key, color, size, button.devicePixelRatioF()))
+    icon.addPixmap(
+        build_nav_pixmap(key, INK_4, size, button.devicePixelRatioF()),
+        QIcon.Mode.Disabled,
+    )
+    button.setIcon(icon)
+    button.setIconSize(QSize(size, size))
+
+
+def icon_label(key: str, color: str = INK_3, size: int = 20) -> QLabel:
+    label = QLabel()
+    label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+    label.setFixedSize(size, size)
+    label.setPixmap(build_nav_pixmap(key, color, size, label.devicePixelRatioF()))
+    label.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+    return label
+
+
+class IconButton(QPushButton):
+    def __init__(self, key: str, label: str, parent=None) -> None:
+        super().__init__(parent)
+        self.setObjectName("IconButton")
+        self.setFixedSize(40, 40)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setToolTip(label)
+        self.setAccessibleName(label)
+        set_button_icon(self, key, size=18)
+
+
+class ElidedLabel(QLabel):
+    """A single-line summary that cannot widen equal-width cards."""
+
+    def __init__(self, text: str = "", parent=None) -> None:
+        super().__init__(parent)
+        self._source_text = text
+        self.setMinimumWidth(0)
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        self.setText(text)
+
+    def setText(self, text: str) -> None:
+        self._source_text = text
+        self.setToolTip(text)
+        self._update_elision()
+
+    def _update_elision(self) -> None:
+        available = max(0, self.contentsRect().width())
+        displayed = QFontMetrics(self.font()).elidedText(
+            self._source_text, Qt.TextElideMode.ElideRight, available
+        )
+        super().setText(displayed)
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self._update_elision()
+
+    def changeEvent(self, event) -> None:
+        super().changeEvent(event)
+        if hasattr(self, "_source_text"):
+            self._update_elision()
 
 
 def _build_chevron_pixmap(
@@ -496,7 +687,7 @@ def _build_chevron_pixmap(
     painter.setRenderHint(QPainter.RenderHint.Antialiasing)
     painter.scale(size / 16.0, size / 16.0)
 
-    pen = QPen(QColor(color), 1.7)
+    pen = QPen(QColor(color), NAV_ICON_STROKE)
     pen.setCapStyle(Qt.PenCapStyle.RoundCap)
     pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
     painter.setPen(pen)
@@ -518,25 +709,22 @@ def _build_chevron_pixmap(
 
 
 class SidebarNavButton(QAbstractButton):
-    """侧边栏导航项：图标 + 文字完全自绘。
-
-    Qt 无法用 QSS 控制 QPushButton 的图标位置和图标-文字间距，旧实现
-    靠给文字加前导空格“凑”出间距，在不同字体下会微妙偏移。这里改成
-    自己画：背景圆角 8px、图标左边距 10px、文字 13px，与设计稿一致。
-    """
+    """Aligned linear icon and text, with native keyboard navigation."""
 
     def __init__(self, key: str, text: str, parent=None) -> None:
         super().__init__(parent)
         self.setObjectName("SidebarItem")
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
-        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.setAccessibleName(text)
         self.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
 
         self._key = key
         self._label_text = text
         self._is_active = False
         self._is_collapsed = False
+        self._focus_visible = False
 
         self.setText(text)
         self.setProperty("active", False)
@@ -574,6 +762,20 @@ class SidebarNavButton(QAbstractButton):
             self.setFixedHeight(NAV_ITEM_HEIGHT)
 
         self.updateGeometry()
+        self.update()
+
+    def focusInEvent(self, event) -> None:
+        self._focus_visible = event.reason() in (
+            Qt.FocusReason.TabFocusReason,
+            Qt.FocusReason.BacktabFocusReason,
+            Qt.FocusReason.ShortcutFocusReason,
+        )
+        super().focusInEvent(event)
+        self.update()
+
+    def focusOutEvent(self, event) -> None:
+        self._focus_visible = False
+        super().focusOutEvent(event)
         self.update()
 
     def _label_font(self) -> QFont:
@@ -622,10 +824,15 @@ class SidebarNavButton(QAbstractButton):
                 float(RADIUS_CONTROL),
             )
 
+        if self._focus_visible:
+            painter.setPen(QPen(QColor(BLUE), 1.0))
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.drawRoundedRect(QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5), 10, 10)
+
         color = BLUE if self._is_active else INK_2
         pixmap = build_nav_pixmap(
             self._key,
-            color,
+            BLUE if self._is_active else INK_3,
             NAV_ICON_SIZE,
             self.devicePixelRatioF(),
         )
@@ -657,7 +864,7 @@ class SidebarNavButton(QAbstractButton):
 
 
 class SidebarToggleButton(QPushButton):
-    """侧边栏右下角的收起/展开按钮（新 UI：36x34 浅蓝胶囊）。"""
+    """Neutral, compact sidebar control."""
 
     ICON_SIZE = 14
 
@@ -665,7 +872,7 @@ class SidebarToggleButton(QPushButton):
         super().__init__(parent)
         self.setObjectName("SidebarToggle")
         self.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.setFixedSize(SIDEBAR_TOGGLE_WIDTH, SIDEBAR_TOGGLE_HEIGHT)
         self.setIconSize(QSize(self.ICON_SIZE, self.ICON_SIZE))
 
@@ -673,11 +880,9 @@ class SidebarToggleButton(QPushButton):
         self.setCollapsed(False)
 
     def _refresh_icon(self) -> None:
-        # 新 UI 的按钮本身就是蓝色语义（浅蓝底 + 蓝描边），
-        # 箭头常态即为蓝色，hover 只由 QSS 改底色，无需手动切图标。
         pixmap = _build_chevron_pixmap(
             pointing_left=not self._is_collapsed,
-            color=BLUE,
+            color=INK_3,
             size=self.ICON_SIZE,
             ratio=self.devicePixelRatioF(),
         )

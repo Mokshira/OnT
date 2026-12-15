@@ -28,6 +28,8 @@ from PyQt6.QtWidgets import (
 )
 
 from .config_manager import AppConfig
+from .theme import make_font
+from .ui_widgets import set_button_icon
 
 
 def render_markdown_preserving_line_breaks(text: str) -> str:
@@ -59,6 +61,10 @@ class FloatingSubtitleWindow(QWidget):
     display_toggle_requested = pyqtSignal()
     appearance_changed = pyqtSignal()
 
+    _MENU_INSET = 16
+    _MENU_PADDING = 8
+    _MENU_BUTTON_SIZE = 32
+
     def __init__(self) -> None:
         super().__init__()
         self._drag_offset: Optional[QPoint] = None
@@ -71,7 +77,7 @@ class FloatingSubtitleWindow(QWidget):
         self._font_color = QColor("white")
         self._background_color = QColor("#000000")
         self._background_opacity = 24
-        self._plain_text = "翻译结果将在这里显示"
+        self._plain_text_parts = ["翻译结果将在这里显示"]
         self._is_streaming = False
         self._is_applying_appearance = False
         self._setup_window()
@@ -85,12 +91,24 @@ class FloatingSubtitleWindow(QWidget):
             | Qt.WindowType.Tool
         )
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setFont(make_font())
+        self.setStyleSheet(
+            """
+            QToolTip {
+                background: #262626;
+                color: #eeeeee;
+                border: none;
+                border-radius: 8px;
+                padding: 8px;
+            }
+            """
+        )
         self.resize(720, 160)
         self.setMinimumSize(320, 100)
 
     def _setup_ui(self) -> None:
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(18, 14, 18, 14)
+        layout.setContentsMargins(16, 8, 16, 8)
         layout.setSpacing(0)
 
         self.background_panel = QFrame(self)
@@ -102,78 +120,79 @@ class FloatingSubtitleWindow(QWidget):
 
         self.menu_frame = QFrame(self)
         self.menu_frame.setObjectName("FloatingMenu")
+        self.menu_frame.setFont(make_font(pixel_size=13))
         self.menu_frame.setStyleSheet(
             """
             QFrame#FloatingMenu {
-                background: rgba(15, 23, 42, 204);
-                border: 1px solid rgba(255, 255, 255, 94);
-                border-radius: 10px;
+                background: rgba(38, 38, 38, 240);
+                border: none;
+                border-radius: 12px;
             }
             QFrame#FloatingMenu QPushButton {
-                color: white;
-                background: rgba(37, 99, 235, 176);
+                color: #eeeeee;
+                background: transparent;
                 border: none;
                 border-radius: 8px;
-                padding: 5px 8px;
-                font-size: 12px;
-                font-weight: 600;
+                padding: 0px;
+                min-width: 32px;
+                min-height: 32px;
             }
-            QFrame#FloatingMenu QPushButton:hover {
-                background: rgba(37, 99, 235, 217);
+            QFrame#FloatingMenu QPushButton:hover,
+            QFrame#FloatingMenu QPushButton:focus {
+                background: #383838;
+            }
+            QFrame#FloatingMenu QPushButton:pressed,
+            QFrame#FloatingMenu QPushButton:checked {
+                background: #454545;
+            }
+            QFrame#FloatingMenu QPushButton::menu-indicator {
+                image: none;
+                width: 0px;
+                height: 0px;
             }
             QFrame#FloatingMenu QLabel {
-                color: rgba(255, 255, 255, 215);
-                font-size: 12px;
-                font-weight: 600;
-                padding-left: 6px;
-            }
-            QFrame#FloatingMenu QSlider::groove:horizontal {
-                background: rgba(255, 255, 255, 70);
-                height: 6px;
-                border-radius: 3px;
-            }
-            QFrame#FloatingMenu QSlider::sub-page:horizontal {
-                background: rgba(59, 130, 246, 220);
-                border-radius: 3px;
-            }
-            QFrame#FloatingMenu QSlider::add-page:horizontal {
-                background: rgba(255, 255, 255, 35);
-                border-radius: 3px;
-            }
-            QFrame#FloatingMenu QSlider::handle:horizontal {
-                background: white;
-                width: 14px;
-                margin: -4px 0;
-                border-radius: 7px;
-                border: 1px solid rgba(37, 99, 235, 200);
+                color: #bfbfbf;
+                background: transparent;
+                border: none;
+                padding: 0px;
             }
             """
         )
 
         menu_layout = QHBoxLayout(self.menu_frame)
-        menu_layout.setContentsMargins(8, 6, 8, 6)
-        menu_layout.setSpacing(6)
+        menu_layout.setContentsMargins(
+            self._MENU_PADDING,
+            self._MENU_PADDING,
+            self._MENU_PADDING,
+            self._MENU_PADDING,
+        )
+        menu_layout.setSpacing(8)
+        self._menu_layout = menu_layout
 
         menu_style = """
             QMenu {
-                background: rgba(15, 23, 42, 235);
-                color: white;
-                border: 1px solid rgba(255, 255, 255, 94);
-                border-radius: 10px;
-                padding: 6px;
+                background: #262626;
+                color: #eeeeee;
+                border: none;
+                border-radius: 12px;
+                padding: 8px;
             }
             QMenu::item {
                 padding: 8px 16px;
-                border-radius: 6px;
-                margin: 2px 6px;
+                border-radius: 8px;
+                margin: 0px;
             }
             QMenu::item:selected {
-                background: rgba(37, 99, 235, 217);
+                background: #383838;
+            }
+            QMenu::item:disabled {
+                color: #929292;
             }
             """
 
-        self.font_button = QPushButton("修改字体")
+        self.font_button = QPushButton(self.menu_frame)
         self.font_menu = QMenu(self.font_button)
+        self.font_menu.setFont(make_font(pixel_size=13))
         self.font_menu.setStyleSheet(menu_style)
         self.font_menu.setMinimumWidth(260)
 
@@ -183,6 +202,9 @@ class FloatingSubtitleWindow(QWidget):
         self.font_size_slider.setPageStep(2)
         self.font_size_slider.setValue(self._font_size)
         self.font_size_value_label = QLabel()
+        self.font_size_value_label.setFont(
+            make_font(pixel_size=13, weight=QFont.Weight.Medium)
+        )
         self.font_size_value_label.setMinimumWidth(48)
         self.font_size_value_label.setAlignment(
             Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
@@ -201,8 +223,9 @@ class FloatingSubtitleWindow(QWidget):
         self.font_button.setMenu(self.font_menu)
         self.font_menu.aboutToHide.connect(self._schedule_menu_hide_check)
 
-        self.background_button = QPushButton("背景控制")
+        self.background_button = QPushButton(self.menu_frame)
         self.background_menu = QMenu(self.background_button)
+        self.background_menu.setFont(make_font(pixel_size=13))
         self.background_menu.setStyleSheet(menu_style)
         self.background_menu.setMinimumWidth(260)
         self.background_color_action = self.background_menu.addAction("背景颜色")
@@ -213,6 +236,9 @@ class FloatingSubtitleWindow(QWidget):
         self.opacity_slider.setPageStep(5)
         self.opacity_slider.setValue(self._background_opacity)
         self.opacity_value_label = QLabel()
+        self.opacity_value_label.setFont(
+            make_font(pixel_size=13, weight=QFont.Weight.Medium)
+        )
         self.opacity_value_label.setMinimumWidth(48)
         self.opacity_value_label.setAlignment(
             Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
@@ -230,50 +256,47 @@ class FloatingSubtitleWindow(QWidget):
         self.background_button.setMenu(self.background_menu)
         self.background_menu.aboutToHide.connect(self._schedule_menu_hide_check)
 
-        self.display_toggle_button = QPushButton("隐藏显示")
-        self.lock_button = QPushButton("锁定窗口")
+        self.display_toggle_button = QPushButton(self.menu_frame)
+        self.lock_button = QPushButton(self.menu_frame)
+        self.lock_button.setCheckable(True)
         self.style_status_label = QLabel()
+        self.style_status_label.setFont(
+            make_font(pixel_size=13, weight=QFont.Weight.Medium)
+        )
         self.style_status_label.setAlignment(
             Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
         )
         self.style_status_label.setSizePolicy(
-            QSizePolicy.Policy.Expanding,
+            QSizePolicy.Policy.Preferred,
             QSizePolicy.Policy.Fixed,
         )
+        self.style_status_label.setAccessibleName("字幕外观状态")
 
-        # 新 UI 设计稿中的悬浮菜单按钮为 80x26；实际尺寸取与 sizeHint 的较大值，
-        # 避免中文标题在高 DPI 下被裁切。
-        minimum_button_width = 80
-        minimum_button_height = 26
-        standard_button_size = self.lock_button.sizeHint()
-        standard_button_width = max(
-            minimum_button_width,
-            standard_button_size.width(),
-            self.font_button.sizeHint().width(),
-            self.background_button.sizeHint().width(),
-            self.display_toggle_button.sizeHint().width(),
-        )
-        standard_button_height = max(
-            minimum_button_height,
-            standard_button_size.height(),
-        )
-
-        for button in (
+        # 纯图标按钮的尺寸不受中文标题或菜单箭头影响，320px 窗口也能容纳。
+        self._menu_buttons = (
             self.font_button,
             self.background_button,
             self.display_toggle_button,
             self.lock_button,
-        ):
-            button.setFixedSize(standard_button_width, standard_button_height)
+        )
+        for button in self._menu_buttons:
+            button.setFixedSize(self._MENU_BUTTON_SIZE, self._MENU_BUTTON_SIZE)
+            button.setFont(make_font(pixel_size=13, weight=QFont.Weight.Medium))
+            button.setCursor(Qt.CursorShape.PointingHandCursor)
+            button.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
 
-        self.font_button.setToolTip("打开字体设置菜单，可调整字号滑块和字体颜色")
-        self.font_size_slider.setToolTip("拖动调节字幕字号")
-        self.font_size_value_label.setToolTip("当前字幕字号")
-        self.background_button.setToolTip("打开背景控制菜单，可调整背景颜色与透明度")
+        set_button_icon(self.font_button, "type", color="#d4d4d4", size=16)
+        set_button_icon(self.background_button, "palette", color="#d4d4d4", size=16)
+        self.font_button.setAccessibleName("字体设置")
+        self.background_button.setAccessibleName("背景设置")
+        self.font_size_slider.setToolTip("拖动调节字幕字号，单位为 pt")
+        self.font_size_slider.setAccessibleName("字幕字号（pt）")
+        self.font_size_value_label.setToolTip("当前字幕字号（pt）")
         self.opacity_slider.setToolTip("拖动调节翻译显示区背景透明度")
+        self.opacity_slider.setAccessibleName("字幕背景透明度")
         self.opacity_value_label.setToolTip("当前翻译显示区背景透明度")
-        self.display_toggle_button.setToolTip("显示或隐藏翻译")
-        self.lock_button.setToolTip("锁定后不可拖动和缩放窗口")
+        self.set_display_toggle_text(True)
+        self._update_lock_button()
 
         self.font_size_slider.valueChanged.connect(self.set_font_size)
         self.font_color_action.triggered.connect(self.choose_font_color)
@@ -292,7 +315,7 @@ class FloatingSubtitleWindow(QWidget):
         self.menu_frame.hide()
 
         self.text_label = QTextBrowser()
-        self.text_label.setMarkdown("翻译结果将在这里显示")
+        self.text_label.setMarkdown(self._plain_text)
         self.text_label.setReadOnly(True)
         self.text_label.setFrameShape(QFrame.Shape.NoFrame)
         self.text_label.setHorizontalScrollBarPolicy(
@@ -300,8 +323,8 @@ class FloatingSubtitleWindow(QWidget):
         )
         self.text_label.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
 
-        font = QFont("Microsoft YaHei UI", self._font_size)
-        font.setBold(True)
+        font = make_font(weight=QFont.Weight.Bold)
+        font.setPointSize(self._font_size)
         self.text_label.setFont(font)
         self._apply_text_style()
 
@@ -315,20 +338,41 @@ class FloatingSubtitleWindow(QWidget):
         self.background_panel.lower()
 
     def _update_background_geometry(self) -> None:
-        self.background_panel.setGeometry(self.rect().adjusted(4, 4, -4, -4))
+        self.background_panel.setGeometry(self.rect())
         self.background_panel.lower()
 
     def _update_menu_geometry(self) -> None:
-        menu_width = max(280, self.width() - 36)
-        self.menu_frame.setFixedWidth(menu_width)
-        self.menu_frame.adjustSize()
-        self.menu_frame.setGeometry(
-            18,
-            10,
+        menu_width = self.width() - self._MENU_INSET * 2
+        self.menu_frame.setFixedSize(
             menu_width,
-            self.menu_frame.sizeHint().height(),
+            self._MENU_BUTTON_SIZE + self._MENU_PADDING * 2,
         )
+        self.menu_frame.move(self._MENU_INSET, 8)
+        self._update_status_visibility()
+        self._menu_layout.activate()
         self._update_background_geometry()
+
+    def _update_status_visibility(self) -> None:
+        margins = self._menu_layout.contentsMargins()
+        spacing = self._menu_layout.spacing()
+        buttons_width = sum(button.width() for button in self._menu_buttons)
+        buttons_width += spacing * (len(self._menu_buttons) - 1)
+        status_space = (
+            self.menu_frame.width()
+            - margins.left()
+            - margins.right()
+            - buttons_width
+            - spacing
+        )
+        # 不截断数值，也不让状态文字抬高窗口最小宽度；窄窗仍可读按钮提示。
+        self.style_status_label.setVisible(
+            status_space >= self.style_status_label.sizeHint().width()
+        )
+
+    @property
+    def _plain_text(self) -> str:
+        """仅在读取原文时拼接，流式追加不复制之前的全部字幕。"""
+        return "".join(self._plain_text_parts)
 
     def set_text(self, text: str) -> None:
         # 完整渲染入口：占位提示、错误提示与最终结果都走这里。
@@ -339,14 +383,14 @@ class FloatingSubtitleWindow(QWidget):
         # 全文 Markdown 解析渲染只发生一次（请求结束时）。
         self._is_streaming = False
         content = text.strip() or "翻译结果将在这里显示"
-        self._plain_text = content
+        self._plain_text_parts = [content]
         self.text_label.setMarkdown(render_markdown_preserving_line_breaks(content))
         self.text_label.verticalScrollBar().setValue(0)
 
     def begin_stream_display(self) -> None:
         """进入流式显示模式：清空旧内容，等待纯文本增量追加。"""
         self._is_streaming = True
-        self._plain_text = ""
+        self._plain_text_parts.clear()
         self.text_label.clear()
         self.text_label.verticalScrollBar().setValue(0)
 
@@ -365,7 +409,7 @@ class FloatingSubtitleWindow(QWidget):
         if not self._is_streaming:
             self.begin_stream_display()
 
-        self._plain_text += delta
+        self._plain_text_parts.append(delta)
 
         scroll_bar = self.text_label.verticalScrollBar()
         should_follow_tail = scroll_bar.value() >= scroll_bar.maximum() - 4
@@ -382,12 +426,26 @@ class FloatingSubtitleWindow(QWidget):
             self.appearance_changed.emit()
 
     def _update_style_status_label(self) -> None:
-        self.style_status_label.setText(
-            f"字号 {self._font_size}px | "
-            f"透明度 {self._background_opacity}%"
-        )
-        self.font_size_value_label.setText(f"{self._font_size}px")
+        status = f"字号 {self._font_size}pt · 透明度 {self._background_opacity}%"
+        self.style_status_label.setText(status)
+        self.style_status_label.setToolTip(status)
+        self.style_status_label.setAccessibleDescription(status)
+        self.menu_frame.setToolTip(status)
+        self.font_size_value_label.setText(f"{self._font_size}pt")
         self.opacity_value_label.setText(f"{self._background_opacity}%")
+        self.font_button.setToolTip(
+            "字体设置：调整字幕字号与颜色\n"
+            f"当前字号 {self._font_size}pt（10–72pt）"
+        )
+        self.background_button.setToolTip(
+            "背景设置：调整显示区颜色与透明度\n"
+            f"当前透明度 {self._background_opacity}%"
+        )
+        self.font_button.setAccessibleDescription(self.font_button.toolTip())
+        self.background_button.setAccessibleDescription(
+            self.background_button.toolTip()
+        )
+        self._update_status_visibility()
 
     def apply_appearance_config(self, config: AppConfig) -> None:
         self._is_applying_appearance = True
@@ -473,26 +531,59 @@ class FloatingSubtitleWindow(QWidget):
         self.opacity_slider.setValue(clamped_value)
         self.opacity_slider.blockSignals(False)
         self._apply_background_style()
+        self._apply_text_style()
         self._update_style_status_label()
         self._emit_appearance_changed()
 
     def toggle_lock(self) -> None:
         self._is_locked = not self._is_locked
-        self.lock_button.setText("解锁窗口" if self._is_locked else "锁定窗口")
-        self.lock_button.setToolTip(
-            "当前已锁定，点击后解锁" if self._is_locked else "锁定后不可拖动和缩放窗口"
-        )
+        self._update_lock_button()
         self.setCursor(Qt.CursorShape.ArrowCursor)
+        self.update()
+
+    def _update_lock_button(self) -> None:
+        self.lock_button.setChecked(self._is_locked)
+        set_button_icon(
+            self.lock_button,
+            "lock" if self._is_locked else "unlock",
+            color="#eeeeee" if self._is_locked else "#d4d4d4",
+            size=16,
+        )
+        self.lock_button.setAccessibleName(
+            "解锁窗口" if self._is_locked else "锁定窗口"
+        )
+        self.lock_button.setToolTip(
+            "窗口已锁定，点击解锁后可拖动和缩放"
+            if self._is_locked
+            else "锁定窗口：锁定后不可拖动和缩放"
+        )
+        self.lock_button.setAccessibleDescription(self.lock_button.toolTip())
 
     def request_toggle_display(self) -> None:
         self.display_toggle_requested.emit()
 
     def set_display_toggle_text(self, is_visible: bool) -> None:
-        self.display_toggle_button.setText("隐藏展示" if is_visible else "显示展示")
+        # 方法名保留给控制器；按钮改用图标，状态仍由控制器回传而不是自行切换。
+        set_button_icon(
+            self.display_toggle_button,
+            "eye" if is_visible else "eye-off",
+            color="#d4d4d4" if is_visible else "#929292",
+            size=16,
+        )
+        self.display_toggle_button.setAccessibleName(
+            "隐藏翻译" if is_visible else "显示翻译"
+        )
+        self.display_toggle_button.setToolTip(
+            "翻译已显示，点击隐藏翻译" if is_visible else "翻译已隐藏，点击显示翻译"
+        )
+        self.display_toggle_button.setAccessibleDescription(
+            self.display_toggle_button.toolTip()
+        )
 
     def _apply_font_size(self) -> None:
-        font = QFont("Microsoft YaHei UI", self._font_size)
-        font.setBold(True)
+        font = make_font(weight=QFont.Weight.Bold)
+        # 已保存的 subtitle_font_size 一直是 QFont 的 pointSize，不能改成 px。
+        font.setPointSize(self._font_size)
         self.text_label.setFont(font)
         # QTextBrowser 的 Markdown 内容以文档形式渲染，
         # 需要同步更新文档默认字体，正文才会跟随字号设置。
@@ -509,6 +600,7 @@ class FloatingSubtitleWindow(QWidget):
                     {self._background_color.blue()},
                     {panel_alpha}
                 );
+                border: none;
                 border-radius: 16px;
             }}
             """
@@ -516,31 +608,34 @@ class FloatingSubtitleWindow(QWidget):
         self.update()
 
     def _apply_text_style(self) -> None:
-        top_padding = self.menu_frame.sizeHint().height() + 10
+        top_padding = self._MENU_BUTTON_SIZE + self._MENU_PADDING * 2
+        decoration_scale = self._background_opacity / 100
+        scroll_alpha = round(100 * decoration_scale)
+        scroll_hover_alpha = round(170 * decoration_scale)
         self.text_label.setStyleSheet(
             f"""
             QTextBrowser {{
                 color: {self._font_color.name()};
                 background: transparent;
                 border: none;
-                border-radius: 10px;
-                padding: {top_padding}px 8px 6px 8px;
-                selection-background-color: rgba(59, 130, 246, 120);
-                selection-color: white;
+                border-radius: 8px;
+                padding: {top_padding}px 8px 8px 8px;
+                selection-background-color: rgba(255, 255, 255, 56);
+                selection-color: {self._font_color.name()};
             }}
             QScrollBar:vertical {{
-                background: rgba(255, 255, 255, 35);
-                width: 10px;
-                border-radius: 5px;
-                margin: 4px 0 4px 0;
+                background: transparent;
+                width: 8px;
+                border-radius: 4px;
+                margin: 8px 0 8px 0;
             }}
             QScrollBar::handle:vertical {{
-                background: rgba(255, 255, 255, 120);
+                background: rgba(255, 255, 255, {scroll_alpha});
                 min-height: 24px;
-                border-radius: 5px;
+                border-radius: 4px;
             }}
             QScrollBar::handle:vertical:hover {{
-                background: rgba(255, 255, 255, 170);
+                background: rgba(255, 255, 255, {scroll_hover_alpha});
             }}
             QScrollBar::add-line:vertical,
             QScrollBar::sub-line:vertical,
@@ -564,40 +659,46 @@ class FloatingSubtitleWindow(QWidget):
             """
             QWidget {
                 background: transparent;
+                border: none;
             }
             QLabel {
-                color: white;
-                font-size: 12px;
-                font-weight: 600;
+                color: #d4d4d4;
             }
             QSlider::groove:horizontal {
-                background: rgba(255, 255, 255, 70);
-                height: 6px;
-                border-radius: 3px;
+                background: #4d4d4d;
+                height: 4px;
+                border-radius: 2px;
             }
             QSlider::sub-page:horizontal {
-                background: rgba(59, 130, 246, 220);
-                border-radius: 3px;
+                background: #708bb8;
+                border-radius: 2px;
             }
             QSlider::add-page:horizontal {
-                background: rgba(255, 255, 255, 35);
-                border-radius: 3px;
+                background: #4d4d4d;
+                border-radius: 2px;
             }
             QSlider::handle:horizontal {
-                background: white;
-                width: 14px;
-                margin: -4px 0;
-                border-radius: 7px;
-                border: 1px solid rgba(37, 99, 235, 200);
+                background: #eeeeee;
+                width: 16px;
+                margin: -6px 0;
+                border-radius: 8px;
+                border: none;
+            }
+            QSlider::handle:horizontal:hover,
+            QSlider::handle:horizontal:focus {
+                background: #ffffff;
             }
             """
         )
 
+        panel.setFont(make_font(pixel_size=13))
+        slider.setFixedHeight(24)
         layout = QVBoxLayout(panel)
-        layout.setContentsMargins(10, 8, 10, 8)
-        layout.setSpacing(6)
+        layout.setContentsMargins(8, 8, 8, 8)
+        layout.setSpacing(8)
 
         title_label = QLabel(title)
+        title_label.setFont(make_font(pixel_size=13, weight=QFont.Weight.Medium))
         title_label.setAlignment(
             Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter
         )
@@ -732,25 +833,18 @@ class FloatingSubtitleWindow(QWidget):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
 
-        # 透明度为 0 时，背景装饰也必须真正透明；此前边框最低
-        # alpha=60、缩放手柄固定可见，会让用户看到一层“没有归零”的残影。
-        decoration_scale = self._background_opacity / 100
-        border_alpha = round(220 * decoration_scale)
-        painter.setBrush(Qt.BrushStyle.NoBrush)
-        if border_alpha > 0:
-            painter.setPen(QPen(QColor(255, 255, 255, border_alpha), 1))
-            painter.drawRoundedRect(self.rect().adjusted(1, 1, -2, -2), 16, 16)
+        # 不绘制装饰边框。缩放提示仅在未锁定时显示，并跟随用户背景透明度；
+        # 透明度归零后不能留下边框或手柄残影。
+        handle_alpha = round(120 * self._background_opacity / 100)
+        if not self._is_locked and handle_alpha > 0:
+            pen = QPen(QColor(255, 255, 255, handle_alpha), 1.5)
+            pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+            painter.setPen(pen)
 
-        handle_base_alpha = 190 if not self._is_locked else 70
-        handle_alpha = round(handle_base_alpha * decoration_scale)
-        if handle_alpha > 0:
-            painter.setPen(QPen(QColor(255, 255, 255, handle_alpha), 2))
+            right = self.width() - 8
+            bottom = self.height() - 8
 
-            right = self.width() - 10
-            bottom = self.height() - 10
-
-            painter.drawLine(right - 18, bottom, right, bottom - 18)
-            painter.drawLine(right - 12, bottom, right, bottom - 12)
-            painter.drawLine(right - 6, bottom, right, bottom - 6)
+            painter.drawLine(right - 16, bottom, right, bottom - 16)
+            painter.drawLine(right - 8, bottom, right, bottom - 8)
 
         super().paintEvent(event)

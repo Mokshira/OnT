@@ -26,6 +26,8 @@ DEFAULT_TRANSLATION_PROMPT_TEMPLATE = (
 DEFAULT_PROMPT_TEMPLATE = DEFAULT_TRANSLATION_PROMPT_TEMPLATE
 
 DEFAULT_MODEL_NAME = "gpt-5.4"
+DEFAULT_REASONING_EFFORT = ""
+REASONING_EFFORT_VALUES = ("none", "minimal", "low", "medium", "high", "xhigh")
 DEFAULT_REFRESH_SHORTCUT = "Ctrl+Shift+R"
 DEFAULT_CAPTURE_SHORTCUT = "Ctrl+Shift+A"
 DEFAULT_CONFIG_FILE_NAME = "config.json"
@@ -35,6 +37,16 @@ DEFAULT_SUBTITLE_FONT_SIZE = 18
 DEFAULT_SUBTITLE_FONT_COLOR = "#ffffff"
 DEFAULT_SUBTITLE_BACKGROUND_COLOR = "#000000"
 DEFAULT_SUBTITLE_BACKGROUND_OPACITY = 24
+
+
+def normalize_reasoning_effort(value: Any) -> str:
+    """规范化每套 API 的思考程度；空串表示不向接口传递该参数。"""
+    if not isinstance(value, str):
+        return DEFAULT_REASONING_EFFORT
+    normalized = value.strip().lower()
+    if normalized in REASONING_EFFORT_VALUES:
+        return normalized
+    return DEFAULT_REASONING_EFFORT
 
 
 def _new_profile_id() -> str:
@@ -100,6 +112,7 @@ class ApiConfig:
     api_key: str = ""
     base_url: str = ""
     model_name: str = ""
+    reasoning_effort: str = DEFAULT_REASONING_EFFORT
 
 
 @dataclass
@@ -165,6 +178,7 @@ class AppConfig:
             item.api_key = str(item.api_key).strip()
             item.base_url = str(item.base_url).strip()
             item.model_name = str(item.model_name).strip()
+            item.reasoning_effort = normalize_reasoning_effort(item.reasoning_effort)
 
         return api_configs
 
@@ -454,6 +468,7 @@ class ConfigManager:
                 api_key=item.api_key,
                 base_url=item.base_url,
                 model_name=item.model_name,
+                reasoning_effort=item.reasoning_effort,
             )
             for item in api_configs
         ]
@@ -593,6 +608,7 @@ class ConfigManager:
             api_key=_coerce_str(data.get("api_key"), ""),
             base_url=_coerce_str(data.get("base_url"), ""),
             model_name=_coerce_str(data.get("model_name"), ""),
+            reasoning_effort=normalize_reasoning_effort(data.get("reasoning_effort")),
         )
         config = AppConfig(
             ocr_api_configs=cls._clone_api_configs([legacy_api_config]),
@@ -638,6 +654,7 @@ class ConfigManager:
             api_key=_coerce_str(data.get("api_key"), ""),
             base_url=_coerce_str(data.get("base_url"), ""),
             model_name=_coerce_str(data.get("model_name"), ""),
+            reasoning_effort=normalize_reasoning_effort(data.get("reasoning_effort")),
         )
 
 

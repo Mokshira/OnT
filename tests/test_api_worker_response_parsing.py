@@ -182,6 +182,23 @@ class ExtractResponseTextTests(unittest.TestCase):
         self.assertEqual(result, "第一块第二块")
         self.assertEqual(received, ["第一块", "第二块"])
 
+    def test_done_finishes_without_waiting_for_http_eof(self):
+        class OpenStream(FakeResponse):
+            def iter_lines(self, decode_unicode=False):
+                yield from super().iter_lines(decode_unicode)
+                raise AssertionError("收到 [DONE] 后不得继续读取连接")
+
+        for content_type in ("text/event-stream", "application/json"):
+            with self.subTest(content_type=content_type):
+                response = OpenStream(
+                    [b"data: ", _sse_frame("结果"), b"data: [DONE]\r"],
+                    content_type,
+                )
+                received = []
+                result = Parser._extract_response_text(response, received.append)
+                self.assertEqual(result, "结果")
+                self.assertEqual(received, ["结果"])
+
     def test_empty_sse_raises_value_error_instead_of_rereading_stream(self):
         response = FakeResponse([b"data: [DONE]"], "text/event-stream")
 

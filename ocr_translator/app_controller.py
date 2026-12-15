@@ -1,22 +1,18 @@
 from __future__ import annotations
 
 import copy
-import hashlib
 import sys
 from pathlib import Path
 from typing import Callable, Optional
 
-from PIL import Image
 from PyQt6.QtCore import (
     QObject,
     QRect,
     QThread,
     QTimer,
-    Qt,
-    pyqtSignal,
     pyqtSlot,
 )
-from PyQt6.QtGui import QGuiApplication, QIcon, QKeySequence, QPixmap
+from PyQt6.QtGui import QIcon, QImage, QKeySequence, QPixmap
 from PyQt6.QtWidgets import QApplication, QMenu, QMessageBox, QSystemTrayIcon
 
 from .api_utils import extract_model_names, normalize_base_url, normalize_models_url
@@ -32,7 +28,7 @@ from .config_manager import (
 )
 from .floating_window import FloatingSubtitleWindow
 from .hotkey_manager import GlobalHotkeyManager
-from .image_utils import image_to_base64, qimage_to_pil_image
+from .image_worker import ImagePreparationWorker, PreparedImage
 from .main_window import MainWindow
 from .models_worker import ModelsFetchWorker
 from .prompt_utils import append_visual_layout_contract
@@ -72,11 +68,11 @@ class AppController(QObject):
         self.capture_overlay = ScreenCaptureOverlay()
         self.selection_frame_overlay = SelectionFrameOverlay()
 
-        self._current_capture: Optional[CaptureResult] = None
         self._last_capture_rect: Optional[QRect] = None
         self._selection_frame_visible = True
         self._request_threads: dict[str, QThread] = {}
-        self._request_workers: dict[str, ApiWorker] = {}
+        self._request_workers: dict[str, ApiWorker | ImagePreparationWorker] = {}
+        self._image_config: AppConfig | None = None
         # 每类请求的流式起始门控：首个可见字符出现前保持占位提示，
         # 之后切换为增量追加显示（配合 ApiWorker.partial_text 的 delta 语义）。
         self._stream_gates: dict[str, StreamStartGate] = {}
@@ -525,9 +521,12 @@ class AppController(QObject):
         self.main_window.model_name_combo.clear()
         self.main_window.model_name_combo.addItems(model_names)
 
-        if current_model and current_model in model_names:
+        # A custom model can be callable even if /models does not list it.
+        # Fetching is only a discovery aid, not permission to overwrite the
+        # model selected for this Profile (or its reasoning setting).
+        if current_model:
             self.main_window.model_name_combo.setCurrentText(current_model)
-        else:
+        elif model_names:
             self.main_window.model_name_combo.setCurrentText(model_names[0])
 
         self._show_info(
@@ -571,6 +570,8 @@ class AppController(QObject):
         self._maybe_finish_shutdown()
 
     def start_capture(self) -> None:
+        if self._is_quitting:
+            return
         try:
             if self._has_active_requests():
                 raise ValueError("已有 OCR / 翻译任务正在处理中，请稍候。")
@@ -615,6 +616,8 @@ class AppController(QObject):
         self._process_capture_result(result)
 
     def refresh_last_capture(self) -> None:
+        if self._is_quitting:
+            return
         try:
             if self._has_active_requests():
                 self._show_error("任务进行中", "已有 OCR / 翻译任务正在处理中，请稍候。")
@@ -655,6 +658,8 @@ class AppController(QObject):
         self._request_threads.pop(request_kind, None)
         self._request_workers.pop(request_kind, None)
         self._stream_gates.pop(request_kind, None)
+        if request_kind == "image":
+            self._image_config = None
         self._maybe_finish_shutdown()
 
     def _find_request_kind_for_worker(self, worker: object) -> Optional[str]:
@@ -680,10 +685,14 @@ class AppController(QObject):
         self.on_api_success(kind, text)
 
     @pyqtSlot(str)
-    def _on_api_error(self, message: str) -> None:
+    def _on_request_error(self, message: str) -> None:
         worker = self.sender()
         kind = self._find_request_kind_for_worker(worker)
-        if kind is None:
+        if kind is None or self._is_quitting:
+            return
+        if isinstance(worker, ImagePreparationWorker):
+            title = "剪贴板处理失败" if worker.from_clipboard else "图片处理失败"
+            self._show_error(title, message)
             return
         self.on_api_error(kind, message)
 
@@ -699,26 +708,60 @@ class AppController(QObject):
                 return
 
     def _process_capture_result(self, result: CaptureResult) -> None:
-        self._current_capture = result
-        self.main_window.update_preview(result.pixmap)
-
+        if self._is_quitting or self._has_active_requests():
+            return
         try:
-            image_base64 = image_to_base64(result.image)
             config = self._build_runtime_config()
+            self._start_image_preparation(result, config)
+        except Exception as exc:
+            self._show_error("图片处理失败", str(exc))
 
+    def _start_image_preparation(
+        self,
+        source: CaptureResult | QImage,
+        config: AppConfig,
+        *,
+        force: bool = False,
+    ) -> None:
+        # 预处理也占用请求槽，沿用同一套防重入、取消和退出排空逻辑。
+        worker = ImagePreparationWorker(
+            source, previous_hash=None if force else self._last_clipboard_image_hash
+        )
+        worker.prepared.connect(self._on_image_prepared)
+        self._image_config = config
+        self._start_request_thread("image", worker)
+
+    @pyqtSlot(object)
+    def _on_image_prepared(self, result: PreparedImage) -> None:
+        config = self._image_config
+        if (
+            self._is_quitting
+            or config is None
+            or self.sender() is not self._request_workers.get("image")
+        ):
+            return
+
+        from_clipboard = result.clipboard_hash is not None
+        try:
+            self.main_window.update_preview(QPixmap.fromImage(result.preview))
+            if from_clipboard:
+                self._last_clipboard_image_hash = result.clipboard_hash
             if not config.ocr_enabled and not config.translation_enabled:
                 self.main_window.update_ocr_result("OCR 与翻译均已关闭。")
                 return
 
             if config.ocr_enabled:
-                self.main_window.update_ocr_result("正在执行 OCR 识别，请稍候...")
+                self.main_window.update_ocr_result(
+                    "检测到新的剪贴板图片，正在执行 OCR 识别..."
+                    if from_clipboard else "正在执行 OCR 识别，请稍候..."
+                )
                 ocr_config = config.get_selected_ocr_api_config()
                 ocr_prompt = self._build_ocr_prompt(config)
                 self._start_api_request(
                     "ocr",
                     ocr_config,
                     ocr_prompt,
-                    image_base64=image_base64,
+                    image_base64=result.image_base64,
                 )
             else:
                 self.main_window.update_ocr_result("OCR 已关闭。")
@@ -731,10 +774,10 @@ class AppController(QObject):
                     "translation",
                     translation_config,
                     translation_prompt,
-                    image_base64=image_base64,
+                    image_base64=result.image_base64,
                 )
         except Exception as exc:
-            self._show_error("图片处理失败", str(exc))
+            self._show_error("剪贴板处理失败" if from_clipboard else "图片处理失败", str(exc))
 
     def on_selection_region_moved(self, rect: QRect) -> None:
         self._last_capture_rect = rect.normalized()
@@ -916,15 +959,15 @@ class AppController(QObject):
 
     def on_clipboard_monitor_toggled(self, checked: bool) -> None:
         # 新 UI：概览页标题栏的按钮统一为中性浅色语义，开/关状态交给
-        # QSS 的 #OverviewHeadButton:checked 表现；这里不能再切 objectName，
-        # 否则会把主窗口设置的 OverviewHeadButton 冲掉，样式退回旧版。
+        # Keep the main window's ClipboardButton identity; its checked state
+        # is styled independently of the primary capture action.
         if checked:
-            self.main_window.clipboard_button.setText("剪贴板自动处理：已开启")
+            self.main_window.clipboard_button.setText("剪贴板监听：开启")
             self._refresh_button_style(self.main_window.clipboard_button)
             self.translate_clipboard_image(force=True, show_no_image_error=True)
             return
 
-        self.main_window.clipboard_button.setText("剪贴板自动处理：已关闭")
+        self.main_window.clipboard_button.setText("剪贴板监听：关闭")
         self._refresh_button_style(self.main_window.clipboard_button)
 
     def on_display_visibility_toggled(self, checked: bool) -> None:
@@ -990,48 +1033,12 @@ class AppController(QObject):
         force: bool = False,
         show_no_image_error: bool = True,
     ) -> None:
+        if self._is_quitting or self._has_active_requests():
+            return
         try:
-            if self._has_active_requests():
-                return
-
             config = self._build_runtime_config()
-            pil_image, pixmap = self._get_image_from_clipboard()
-            image_base64 = image_to_base64(pil_image)
-            image_hash = hashlib.sha256(image_base64.encode("utf-8")).hexdigest()
-
-            if not force and image_hash == self._last_clipboard_image_hash:
-                return
-
-            self._last_clipboard_image_hash = image_hash
-            self.main_window.update_preview(pixmap)
-
-            if not config.ocr_enabled and not config.translation_enabled:
-                self.main_window.update_ocr_result("OCR 与翻译均已关闭。")
-                return
-
-            if config.ocr_enabled:
-                self.main_window.update_ocr_result("检测到新的剪贴板图片，正在执行 OCR 识别...")
-                ocr_config = config.get_selected_ocr_api_config()
-                ocr_prompt = self._build_ocr_prompt(config)
-                self._start_api_request(
-                    "ocr",
-                    ocr_config,
-                    ocr_prompt,
-                    image_base64=image_base64,
-                )
-            else:
-                self.main_window.update_ocr_result("OCR 已关闭。")
-
-            if config.translation_enabled:
-                translation_config = config.get_selected_translation_api_config()
-                translation_prompt = self._build_translation_prompt(config)
-                self.floating_window.set_text("正在翻译，请稍候...")
-                self._start_api_request(
-                    "translation",
-                    translation_config,
-                    translation_prompt,
-                    image_base64=image_base64,
-                )
+            image = self._get_image_from_clipboard()
+            self._start_image_preparation(image, config, force=force)
         except Exception as exc:
             if "剪贴板中未检测到图片" in str(exc):
                 if not show_no_image_error:
@@ -1054,26 +1061,28 @@ class AppController(QObject):
         if request_kind in self._request_threads:
             return
 
-        thread = QThread(self)
         worker = ApiWorker(
             api_config,
             prompt,
             image_base64=image_base64,
             text_input=text_input,
         )
-        worker.moveToThread(thread)
+        self._stream_gates[request_kind] = StreamStartGate()
+        worker.partial_text.connect(self._on_api_partial_text)
+        worker.finished.connect(self._on_api_success)
+        self._start_request_thread(request_kind, worker)
 
+    def _start_request_thread(
+        self, request_kind: str, worker: ApiWorker | ImagePreparationWorker
+    ) -> None:
+        thread = QThread(self)
+        worker.moveToThread(thread)
         self._request_threads[request_kind] = thread
         self._request_workers[request_kind] = worker
-        self._stream_gates[request_kind] = StreamStartGate()
 
         # 全部连接必须在 thread.start() 前完成。
         thread.started.connect(worker.run)
-        # 三类业务信号通过绑定在控制器上的代理 slot 转发（sender 身份查找），
-        # Qt 会以 AutoConnection 将调用排队到控制器所在的主线程。
-        worker.partial_text.connect(self._on_api_partial_text)
-        worker.finished.connect(self._on_api_success)
-        worker.error.connect(self._on_api_error)
+        worker.error.connect(self._on_request_error)
         # 唯一的生命周期终止信号是 done，驱动线程退出。
         worker.done.connect(thread.quit)
         # 统一释放顺序：worker.deleteLater、控制器清理、thread.deleteLater。
@@ -1167,20 +1176,16 @@ class AppController(QObject):
             )
         return append_visual_layout_contract(prompt, task="translation")
 
-    def _get_image_from_clipboard(self) -> tuple[Image.Image, QPixmap]:
+    def _get_image_from_clipboard(self) -> QImage:
         clipboard = QApplication.clipboard()
-
-        pixmap = clipboard.pixmap()
-        if pixmap is not None and not pixmap.isNull():
-            qimage = pixmap.toImage()
-            pil_image = qimage_to_pil_image(qimage)
-            return pil_image, pixmap
 
         qimage = clipboard.image()
         if qimage is not None and not qimage.isNull():
-            pixmap = QPixmap.fromImage(qimage)
-            pil_image = qimage_to_pil_image(qimage)
-            return pil_image, pixmap
+            return qimage
+
+        pixmap = clipboard.pixmap()
+        if pixmap is not None and not pixmap.isNull():
+            return pixmap.toImage()
 
         raise ValueError("剪贴板中未检测到图片。")
 

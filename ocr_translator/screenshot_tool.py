@@ -1,10 +1,8 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from io import BytesIO
 from typing import Optional
 
-from PIL import Image
 from PyQt6.QtCore import QPoint, QRect, Qt, pyqtSignal
 from PyQt6.QtGui import (
     QColor,
@@ -14,63 +12,17 @@ from PyQt6.QtGui import (
     QMouseEvent,
     QPainter,
     QPen,
-    QPixmap,
+    QRegion,
 )
 from PyQt6.QtWidgets import QApplication, QMenu, QWidget
 
 
 @dataclass
 class CaptureResult:
-    """
-    截图结果对象。
-    """
+    """主线程只抓屏，保留各屏的全局逻辑矩形和可跨线程读取的原始像素。"""
 
-    image: Image.Image
-    pixmap: QPixmap
     rect: QRect
-
-
-def _qimage_to_pil_image(qimage) -> Image.Image:
-    """
-    将 QImage 安全转换为 PIL.Image。
-    """
-    if qimage.isNull():
-        raise ValueError("QImage 为空，无法转换为 PIL.Image。")
-
-    converted = qimage.convertToFormat(qimage.Format.Format_RGBA8888)
-
-    width = converted.width()
-    height = converted.height()
-    bytes_per_line = converted.bytesPerLine()
-
-    ptr = converted.bits()
-    buffer = ptr.asstring(bytes_per_line * height)
-
-    return Image.frombuffer(
-        "RGBA",
-        (width, height),
-        buffer,
-        "raw",
-        "RGBA",
-        bytes_per_line,
-        1,
-    ).convert("RGB")
-
-
-def _pil_image_to_qpixmap(image: Image.Image) -> QPixmap:
-    """
-    将 PIL.Image 转换为 QPixmap（用于跨屏拼合结果的预览显示）。
-    """
-    rgba_image = image.convert("RGBA")
-    buffer = rgba_image.tobytes("raw", "RGBA")
-    qimage = QImage(
-        buffer,
-        rgba_image.width,
-        rgba_image.height,
-        rgba_image.width * 4,
-        QImage.Format.Format_RGBA8888,
-    )
-    return QPixmap.fromImage(qimage.copy())
+    pieces: list[tuple[QRect, QImage]]
 
 
 def capture_region(rect: QRect) -> Optional[CaptureResult]:
@@ -83,17 +35,14 @@ def capture_region(rect: QRect) -> Optional[CaptureResult]:
     导致截图位置整体上移或下移。使用 Qt 原生抓屏可保持坐标一致。
 
     多显示器下选区可能横跨多块屏幕（各自分辨率 / 缩放不同，
-    devicePixelRatio 也不同），因此按屏幕逐块抓取：
-    - 单屏选区：直接使用该屏幕原生分辨率，不做任何转换；
-    - 跨屏选区：各屏分别抓取后按逻辑坐标拼合到同一张画布上，
-      保证每一屏的内容都落在正确位置。
+    devicePixelRatio 也不同），因此按屏幕逐块抓取，交给后台线程按需拼合。
     """
     normalized_rect = rect.normalized()
     if normalized_rect.width() < 1 or normalized_rect.height() < 1:
         return None
 
     try:
-        pieces: list[tuple[QRect, QPixmap]] = []
+        pieces: list[tuple[QRect, QImage]] = []
         for screen in QGuiApplication.screens():
             intersected = screen.geometry().intersected(normalized_rect)
             if intersected.isNull():
@@ -109,44 +58,12 @@ def capture_region(rect: QRect) -> Optional[CaptureResult]:
                 intersected.height(),
             )
             if not pixmap.isNull():
-                pieces.append((intersected, pixmap))
+                pieces.append((intersected, pixmap.toImage()))
 
         if not pieces:
             return None
 
-        # 常见路径：选区完全落在单块屏幕内，直接使用该屏幕原生分辨率。
-        if len(pieces) == 1 and pieces[0][0] == normalized_rect:
-            pixmap = pieces[0][1]
-            image = _qimage_to_pil_image(pixmap.toImage())
-            return CaptureResult(image=image, pixmap=pixmap, rect=normalized_rect)
-
-        # 跨屏选区：按逻辑坐标把各屏内容拼到同一张画布上。
-        canvas = Image.new(
-            "RGB",
-            (normalized_rect.width(), normalized_rect.height()),
-            (0, 0, 0),
-        )
-        for intersected, pixmap in pieces:
-            piece_image = _qimage_to_pil_image(pixmap.toImage())
-            if (
-                piece_image.width != intersected.width()
-                or piece_image.height != intersected.height()
-            ):
-                piece_image = piece_image.resize(
-                    (intersected.width(), intersected.height()),
-                    Image.Resampling.LANCZOS,
-                )
-            offset = (
-                intersected.x() - normalized_rect.x(),
-                intersected.y() - normalized_rect.y(),
-            )
-            canvas.paste(piece_image, offset)
-
-        return CaptureResult(
-            image=canvas,
-            pixmap=_pil_image_to_qpixmap(canvas),
-            rect=normalized_rect,
-        )
+        return CaptureResult(rect=normalized_rect, pieces=pieces)
     except Exception:
         return None
 
@@ -347,7 +264,7 @@ class _ScreenOverlayWindow(QWidget):
         super().__init__()
         self.screen_geometry = QRect(screen_geometry)
         self._is_selecting = False
-        self._selection_rect = QRect()  # 全局逻辑坐标
+        self._visible_selection = QRect()  # 本屏可见的局部逻辑坐标
         self._setup_window()
 
     def _setup_window(self) -> None:
@@ -363,14 +280,24 @@ class _ScreenOverlayWindow(QWidget):
     def show_for_capture(self) -> None:
         """把窗口铺满自己负责的那块屏幕并显示。"""
         self._is_selecting = False
-        self._selection_rect = QRect()
+        self._visible_selection = QRect()
         self.setGeometry(self.screen_geometry)
         self.showFullScreen()
         self.raise_()
 
     def set_selection_rect(self, global_rect: QRect) -> None:
-        self._selection_rect = global_rect
-        self.update()
+        visible = self._map_global_rect_to_local(global_rect).intersected(self.rect())
+        previous = self._visible_selection
+        if visible == previous:
+            return
+        self._visible_selection = visible
+
+        # 仅重绘选区进出的部分，向各边扩展 2px 以覆盖新旧描边及抗锯齿。
+        dirty = QRegion(previous).xored(QRegion(visible))
+        for _ in range(2):
+            dirty = dirty | dirty.translated(1, 0) | dirty.translated(-1, 0)
+            dirty = dirty | dirty.translated(0, 1) | dirty.translated(0, -1)
+        self.update(dirty.intersected(self.rect()))
 
     def mousePressEvent(self, event: QMouseEvent) -> None:
         if event.button() == Qt.MouseButton.LeftButton:
@@ -410,10 +337,9 @@ class _ScreenOverlayWindow(QWidget):
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
 
         # 整体半透明暗罩
-        painter.fillRect(self.rect(), QColor(0, 0, 0, 90))
+        painter.fillRect(event.rect(), QColor(0, 0, 0, 90))
 
-        local_rect = self._map_global_rect_to_local(self._selection_rect)
-        visible_rect = local_rect.intersected(self.rect())
+        visible_rect = self._visible_selection
         if visible_rect.isNull():
             return
 
@@ -546,8 +472,7 @@ class ScreenCaptureOverlay(QWidget):
 
     def _capture_selected_region(self) -> Optional[CaptureResult]:
         """
-        抓取选区内容。选区使用全局逻辑坐标，
-        由 capture_region 内部按屏幕拆分 / 拼合。
+        抓取选区内容。选区使用全局逻辑坐标，由 capture_region 按屏幕拆分。
         """
         return capture_region(self._selection_rect)
 

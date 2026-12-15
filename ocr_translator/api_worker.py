@@ -8,7 +8,11 @@ from typing import Any, Callable, Optional
 import requests
 from PyQt6.QtCore import QObject, pyqtSignal
 
-from .config_manager import ApiConfig
+from .config_manager import (
+    ApiConfig,
+    DEFAULT_REASONING_EFFORT,
+    normalize_reasoning_effort,
+)
 from .stream_utils import PartialTextCoalescer
 
 
@@ -117,6 +121,7 @@ class ApiWorker(QObject):
                 prompt=self.prompt,
                 image_base64=self.image_base64,
                 text_input=self.text_input,
+                reasoning_effort=self.api_config.reasoning_effort,
             )
             headers = self._build_headers()
 
@@ -199,6 +204,7 @@ class ApiWorker(QObject):
         *,
         image_base64: str | None = None,
         text_input: str | None = None,
+        reasoning_effort: str = DEFAULT_REASONING_EFFORT,
     ) -> dict[str, Any]:
         if image_base64:
             content: list[dict[str, Any]] = [
@@ -224,7 +230,7 @@ class ApiWorker(QObject):
                 }
             ]
 
-        return {
+        payload: dict[str, Any] = {
             "model": model_name,
             "messages": [
                 {
@@ -237,6 +243,10 @@ class ApiWorker(QObject):
                 "include_usage": True,
             },
         }
+        reasoning_effort = normalize_reasoning_effort(reasoning_effort)
+        if reasoning_effort:
+            payload["reasoning_effort"] = reasoning_effort
+        return payload
 
     @classmethod
     def _extract_response_text(
@@ -276,10 +286,8 @@ class ApiWorker(QObject):
             if streamed_text:
                 return streamed_text
 
-            # iter_lines 已经把响应体消费干净，此处绝不能再回落
-            # response.json()：对已消费的流调用 .json() 必然抛
-            # JSONDecodeError，而它同时继承自 RequestException，会被 run()
-            # 归类成“网络请求异常”，给出与真实原因完全无关的报错。
+            # SSE 已结束，不再尝试读取 response.json()，避免等待连接关闭
+            # 或把空结果误报为网络异常。
             # 空结果只有两种可能：被取消，或模型确实没有产出可见内容。
             if should_cancel is not None and should_cancel():
                 return ""
@@ -339,7 +347,10 @@ class ApiWorker(QObject):
                 continue
 
             data_str = line[5:].strip()
-            if not data_str or data_str == "[DONE]":
+            if data_str == "[DONE]":
+                # 以协议结束帧为准，部分服务不会立即关闭 HTTP 连接。
+                break
+            if not data_str:
                 continue
 
             try:
